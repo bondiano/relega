@@ -2,19 +2,23 @@
 //! or `use relega::omni::prelude::*`).
 
 pub use crate::{
-    BgDialogCommand, BgDialogOp, BgDialogResult, BgManager, BgUpdateMode, ChannelCapabilities,
-    ChannelId, ChannelOptionExt, ChannelOptions, ChannelPeer, ChannelUserId, DialogActionOutcome,
+    AccountRecord, BgDialogCommand, BgDialogOp, BgDialogResult, BgManager, BgUpdateMode,
+    BindingVisibility, CaseParticipant, ChannelCapabilities, ChannelId, ChannelOptionExt,
+    ChannelOptions, ChannelPeer, ChannelUserId, ChatBinding, ConversationCase,
+    ConversationDirectory, ConversationModelError, CopySyncStatus, DialogActionOutcome,
     DialogFormOutcome, DialogSessionState, DiscordOptions, FileIdCache, FileIdCacheKey,
-    FormCapability, FormValidationError, Grant, IdentityLinker, InvalidChannelId, LinkError,
-    LinkToken, MediaCacheKey, OmniActor, OmniAttachment, OmniAttachmentKind, OmniBot, OmniButton,
-    OmniButtonRow, OmniButtonStyle, OmniChannel, OmniChannelAdapter, OmniCommand, OmniCommandError,
-    OmniCommandSpec, OmniCommands, OmniCtx, OmniDialog, OmniDialogAction, OmniDialogStep,
-    OmniError, OmniEvent, OmniForm, OmniFormField, OmniFormFieldKind, OmniFormSpec, OmniI18n,
-    OmniKey, OmniMediaSource, OmniNav, OmniPushSink, OmniReply, OmniRichText, OmniRuntime,
-    OmniScreen, OmniSelectOption, OmniSession, OmniStreamCollector, OmniStreamConfig,
-    OmniStreamFrame, OmniStreamSpec, OmniTextSpan, OmniTurnResult, OmniTurnUpdate, OmniView,
-    Provides, PushTarget, Res, SessionSharePolicy, StreamingCapability, TelegramOptions, TurnScope,
-    WebOptions, adapt_screen_to_capabilities, link_command_spec, omni_dialog,
+    FormCapability, FormValidationError, Grant, IdentityLinker, IntegrationId, InvalidChannelId,
+    LinkError, LinkToken, MediaCacheKey, MessageCopy, OmniActor, OmniAttachment,
+    OmniAttachmentKind, OmniBot, OmniButton, OmniButtonRow, OmniButtonStyle, OmniChannel,
+    OmniChannelAdapter, OmniCommand, OmniCommandError, OmniCommandSpec, OmniCommands, OmniCtx,
+    OmniDialog, OmniDialogAction, OmniDialogStep, OmniError, OmniEvent, OmniForm, OmniFormField,
+    OmniFormFieldKind, OmniFormSpec, OmniI18n, OmniKey, OmniMediaSource, OmniNav, OmniPushSink,
+    OmniReply, OmniRichText, OmniRuntime, OmniScreen, OmniSelectOption, OmniSession,
+    OmniStreamCollector, OmniStreamConfig, OmniStreamFrame, OmniStreamSpec, OmniTextSpan,
+    OmniTurnResult, OmniTurnUpdate, OmniView, OrganizationId, ParticipantAccess, ParticipantRole,
+    Provides, PushCopyReceipt, PushDeliveryStatus, PushReport, PushTarget, Res, SessionSharePolicy,
+    StreamingCapability, TelegramOptions, ThreadKey, TurnScope, WebOptions,
+    adapt_screen_to_capabilities, link_command_spec, omni_dialog,
 };
 
 #[cfg(feature = "web-axum")]

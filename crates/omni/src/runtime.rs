@@ -583,6 +583,143 @@ pub trait OmniActor: Send + Sync {
     ) -> impl Future<Output = ()> + Send;
 }
 
+/// Per-target delivery status reported by [`OmniPushSink::deliver_push_receipt`] and
+/// [`OmniRuntime::push_with_report`].
+///
+/// Explicitly separates missing senders, durable outbox enqueueing, confirmed platform delivery
+/// (with optional authoritative remote message/thread IDs), non-ambiguous failures, and
+/// ambiguous `Unknown` transport outcomes requiring reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PushDeliveryStatus {
+    /// No [`OmniPushSink`] is registered for the target channel and no durable outbox queued it.
+    NoSender,
+    /// Outbound delivery was durably persisted into an outbox queue (not yet confirmed delivered).
+    Queued {
+        /// Optional outbox job identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+    },
+    /// Platform confirmed delivery. Legacy sinks that do not surface platform IDs leave
+    /// `remote_message_id` and `remote_thread_id` as `None` so callers never invent fake bindings.
+    Delivered {
+        /// Authoritative platform message ID returned by the adapter, if available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_message_id: Option<String>,
+        /// Authoritative platform thread/topic ID returned by the adapter, if available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_thread_id: Option<String>,
+    },
+    /// Platform rejected delivery before applying (safe to retry if `retryable` is `true`).
+    Failed {
+        /// Human-readable error detail.
+        error: String,
+        /// True for transient errors (for example HTTP 429 or 503); false for permanent rejects.
+        retryable: bool,
+    },
+    /// Ambiguous transport outcome (for example disconnect after write); requires reconciliation
+    /// or explicit operator decision rather than blind resend or assuming delivery.
+    Unknown {
+        /// Diagnostic reason explaining why delivery outcome is uncertain.
+        reason: String,
+    },
+}
+
+impl PushDeliveryStatus {
+    /// True only when the platform confirmed delivery.
+    #[must_use]
+    pub const fn is_delivered(&self) -> bool {
+        matches!(self, Self::Delivered { .. })
+    }
+
+    /// True when the send was durably queued into an outbox (not yet delivered).
+    #[must_use]
+    pub const fn is_queued(&self) -> bool {
+        matches!(self, Self::Queued { .. })
+    }
+
+    /// True when no sender was registered for the target channel.
+    #[must_use]
+    pub const fn is_no_sender(&self) -> bool {
+        matches!(self, Self::NoSender)
+    }
+
+    /// True when delivery outcome is ambiguous and needs reconciliation.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+
+    /// Authoritative remote message ID when delivered by an adapter that reports IDs.
+    #[must_use]
+    pub fn remote_message_id(&self) -> Option<&str> {
+        match self {
+            Self::Delivered {
+                remote_message_id, ..
+            } => remote_message_id.as_deref(),
+            Self::NoSender | Self::Queued { .. } | Self::Failed { .. } | Self::Unknown { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Authoritative remote thread/topic ID when delivered by an adapter that reports threads.
+    #[must_use]
+    pub fn remote_thread_id(&self) -> Option<&str> {
+        match self {
+            Self::Delivered {
+                remote_thread_id, ..
+            } => remote_thread_id.as_deref(),
+            Self::NoSender | Self::Queued { .. } | Self::Failed { .. } | Self::Unknown { .. } => {
+                None
+            }
+        }
+    }
+}
+
+/// Per-target delivery receipt pairing a selected [`ChannelPeer`] with its [`PushDeliveryStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushCopyReceipt {
+    /// Selected recipient peer.
+    pub peer: ChannelPeer,
+    /// Explicit send/queue/missing-sender/failure/unknown outcome for this recipient.
+    pub status: PushDeliveryStatus,
+}
+
+/// Aggregate result returned by [`OmniRuntime::push_with_report`], strictly separating target
+/// selection (`selected`) from independent per-recipient delivery outcomes (`receipts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushReport {
+    /// Ordered recipient peers selected before attempting delivery.
+    pub selected: Vec<ChannelPeer>,
+    /// One receipt per selected target; a failure on target `i` never skips target `i + 1`.
+    pub receipts: Vec<PushCopyReceipt>,
+}
+
+impl PushReport {
+    /// All recipients whose delivery was confirmed by a registered sink.
+    #[must_use]
+    pub fn delivered_peers(&self) -> Vec<ChannelPeer> {
+        self.receipts
+            .iter()
+            .filter(|r| r.status.is_delivered())
+            .map(|r| r.peer.clone())
+            .collect()
+    }
+
+    /// True when at least one selected target failed or ended in [`PushDeliveryStatus::Unknown`].
+    #[must_use]
+    pub fn has_failures_or_unknown(&self) -> bool {
+        self.receipts.iter().any(|r| {
+            matches!(
+                r.status,
+                PushDeliveryStatus::Failed { .. } | PushDeliveryStatus::Unknown { .. }
+            )
+        })
+    }
+}
+
 /// Object-safe outbound channel delivery sink invoked by proactive [`OmniRuntime::push`]
 /// and [`BgManager`](relega_flow::BgManager) background updates.
 pub trait OmniPushSink: Send + Sync {
@@ -592,6 +729,31 @@ pub trait OmniPushSink: Send + Sync {
         peer: &'a ChannelPeer,
         replies: &'a [OmniReply],
     ) -> OmniFuture<'a, Result<(), String>>;
+
+    /// Deliver `replies` proactively to `peer` and return a structured [`PushDeliveryStatus`]
+    /// carrying authoritative remote message/thread IDs or an explicit `Unknown` outcome.
+    ///
+    /// Legacy adapters that only implement [`Self::deliver_push`] inherit this default
+    /// implementation, which reports `Delivered { remote_message_id: None, remote_thread_id: None }`
+    /// without synthesizing fake remote bindings.
+    fn deliver_push_receipt<'a>(
+        &'a self,
+        peer: &'a ChannelPeer,
+        replies: &'a [OmniReply],
+    ) -> OmniFuture<'a, PushDeliveryStatus> {
+        Box::pin(async move {
+            match self.deliver_push(peer, replies).await {
+                Ok(()) => PushDeliveryStatus::Delivered {
+                    remote_message_id: None,
+                    remote_thread_id: None,
+                },
+                Err(error) => PushDeliveryStatus::Failed {
+                    error,
+                    retryable: true,
+                },
+            }
+        })
+    }
 }
 
 /// Errors produced by [`OmniRuntime`].
@@ -1234,28 +1396,42 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
         Ok(result)
     }
 
-    /// Proactively push `replies` to `key` strictly through its FIFO actor mailbox, selecting
-    /// target channel peers according to `target` (`LastActive`, `AllLinked`, `Specific`, or
-    /// `PreferredOrder`).
-    pub async fn push(
+    /// Resolve the ordered recipient peers for `key` according to `target` without performing
+    /// any network send or state mutation.
+    pub async fn select_push_targets(
+        &self,
+        key: &OmniKey,
+        target: &PushTarget,
+    ) -> Result<Vec<ChannelPeer>, OmniError> {
+        let peers_record = self.linker.load_peers(key).await?;
+        Ok(peers_record.select(target))
+    }
+
+    /// Proactively push `replies` to `key` strictly through its FIFO actor mailbox, separating
+    /// target selection from independent per-recipient delivery outcomes.
+    ///
+    /// Every selected recipient is attempted even if an earlier recipient fails, returns
+    /// [`PushDeliveryStatus::Unknown`], or has no registered sender (`NoSender` / `Queued`).
+    pub async fn push_with_report(
         &self,
         key: OmniKey,
         target: PushTarget,
         replies: Vec<OmniReply>,
-    ) -> Result<Vec<ChannelPeer>, OmniError> {
+    ) -> Result<PushReport, OmniError> {
         let _lane = self.locks.lock(key.storage_key()).await;
-        let peers_record = self.linker.load_peers(&key).await?;
-        let targets = peers_record.select(&target);
-        if targets.is_empty() {
-            return Ok(Vec::new());
+        let selected = self.select_push_targets(&key, &target).await?;
+        if selected.is_empty() {
+            return Ok(PushReport::default());
         }
 
         let (state, mut revision) = self.load_turn_state(&key).await?;
         let state = state.unwrap_or_default();
         let encoded = serde_json::to_vec(&state)?;
+        let mut receipts = Vec::with_capacity(selected.len());
 
-        for peer in &targets {
-            self.persist_turn_state(&key, revision, peer, &encoded, &replies)
+        for peer in &selected {
+            let current_rev = revision;
+            self.persist_turn_state(&key, current_rev, peer, &encoded, &replies)
                 .await?;
             revision = revision.saturating_add(1);
             let sink = self
@@ -1264,21 +1440,35 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&peer.channel())
                 .cloned();
-            if let Some(sink) = sink {
-                match sink.deliver_push(peer, &replies).await {
-                    Ok(()) => self.telemetry.record_push(peer.channel_ref(), true),
-                    Err(err) => {
-                        self.telemetry.record_push(peer.channel_ref(), false);
-                        return Err(OmniError::Push(err));
+            let status = if let Some(sink) = sink {
+                let status = sink.deliver_push_receipt(peer, &replies).await;
+                match &status {
+                    PushDeliveryStatus::Delivered { .. } => {
+                        self.telemetry.record_push(peer.channel_ref(), true);
                     }
+                    PushDeliveryStatus::Failed { .. } | PushDeliveryStatus::Unknown { .. } => {
+                        self.telemetry.record_push(peer.channel_ref(), false);
+                    }
+                    PushDeliveryStatus::NoSender | PushDeliveryStatus::Queued { .. } => {}
+                }
+                status
+            } else if self.durable.is_some() {
+                PushDeliveryStatus::Queued {
+                    job_id: Some(format!("{}:rev:{current_rev}", key.storage_key())),
                 }
             } else {
-                self.telemetry.record_push(peer.channel_ref(), true);
-            }
+                PushDeliveryStatus::NoSender
+            };
+            receipts.push(PushCopyReceipt {
+                peer: peer.clone(),
+                status,
+            });
         }
 
         let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
-        let source_channel = targets.first().map_or(ChannelId::WEB, ChannelPeer::channel);
+        let source_channel = selected
+            .first()
+            .map_or(ChannelId::WEB, ChannelPeer::channel);
         let result = OmniTurnResult {
             turn_id,
             key,
@@ -1286,7 +1476,44 @@ impl<A: OmniActor, S: KeyValueStore + Clone> OmniRuntime<A, S> {
             replies,
         };
         self.notify_subscribers(&result, source_channel);
-        Ok(targets)
+        Ok(PushReport { selected, receipts })
+    }
+
+    /// Proactively push `replies` to `key` strictly through its FIFO actor mailbox, selecting
+    /// target channel peers according to `target` (`LastActive`, `AllLinked`, `Specific`, or
+    /// `PreferredOrder`).
+    ///
+    /// All selected recipients are attempted before surfacing the first delivery error. For full
+    /// per-recipient receipts (including remote message IDs, `NoSender`, `Queued`, and `Unknown`),
+    /// prefer [`Self::push_with_report`].
+    pub async fn push(
+        &self,
+        key: OmniKey,
+        target: PushTarget,
+        replies: Vec<OmniReply>,
+    ) -> Result<Vec<ChannelPeer>, OmniError> {
+        let report = self.push_with_report(key, target, replies).await?;
+        for receipt in &report.receipts {
+            match &receipt.status {
+                PushDeliveryStatus::Failed { error, .. } => {
+                    return Err(OmniError::Push(error.clone()));
+                }
+                PushDeliveryStatus::Unknown { reason } => {
+                    return Err(OmniError::Push(format!(
+                        "unknown delivery outcome: {reason}"
+                    )));
+                }
+                PushDeliveryStatus::Delivered { .. }
+                | PushDeliveryStatus::Queued { .. }
+                | PushDeliveryStatus::NoSender => {}
+            }
+        }
+        Ok(report
+            .receipts
+            .into_iter()
+            .filter(|r| !r.status.is_no_sender())
+            .map(|r| r.peer)
+            .collect())
     }
 
     async fn persist_turn_state(
@@ -1614,6 +1841,16 @@ where
 fn parse_omni_key_string(raw: &str) -> OmniKey {
     if let Some(acc) = raw.strip_prefix("account:") {
         return OmniKey::LinkedAccount(acc.to_owned());
+    }
+    if let Some(rest) = raw.strip_prefix("case:")
+        && let Some((org_id, case_id)) = rest.split_once(':')
+        && !org_id.is_empty()
+        && !case_id.is_empty()
+    {
+        return OmniKey::SharedCase {
+            org_id: org_id.to_owned(),
+            case_id: case_id.to_owned(),
+        };
     }
     if let Some((prefix, scope)) = raw.split_once(':')
         && !prefix.is_empty()

@@ -534,8 +534,16 @@ pub enum OmniKey {
         /// Channel-scoped conversation/user key.
         scope: String,
     },
-    /// Unified cross-channel account key shared across all linked platforms.
+    /// Unified cross-channel account key shared across all linked platforms (`/link`).
     LinkedAccount(String),
+    /// Organization-scoped shared conversation / support case spanning multiple channels,
+    /// integrations, threads, and participant roles.
+    SharedCase {
+        /// Owning tenant / organization identifier.
+        org_id: String,
+        /// Case / conversation identifier unique within `org_id`.
+        case_id: String,
+    },
 }
 
 impl OmniKey {
@@ -548,12 +556,24 @@ impl OmniKey {
         }
     }
 
+    /// Construct an organization-scoped shared conversation key (`M03`).
+    #[must_use]
+    pub fn shared_case(org_id: impl Into<String>, case_id: impl Into<String>) -> Self {
+        Self::SharedCase {
+            org_id: org_id.into(),
+            case_id: case_id.into(),
+        }
+    }
+
     /// Deterministic storage key representation.
     #[must_use]
     pub fn storage_key(&self) -> String {
         match self {
             Self::PerChannel { channel, scope } => format!("omni:state:ch:{channel}:{scope}"),
             Self::LinkedAccount(acc) => format!("omni:state:acc:{acc}"),
+            Self::SharedCase { org_id, case_id } => {
+                format!("omni:state:org:{org_id}:case:{case_id}")
+            }
         }
     }
 }
@@ -563,6 +583,7 @@ impl fmt::Display for OmniKey {
         match self {
             Self::PerChannel { channel, scope } => write!(f, "{channel}:{scope}"),
             Self::LinkedAccount(acc) => write!(f, "account:{acc}"),
+            Self::SharedCase { org_id, case_id } => write!(f, "case:{org_id}:{case_id}"),
         }
     }
 }
@@ -855,5 +876,599 @@ impl<S: KeyValueStore> IdentityLinker<S> {
         h.update(self.nonce.fetch_add(1, Ordering::Relaxed).to_be_bytes());
         let d = h.finalize();
         format!("RLG-{:02X}{:02X}-{:02X}{:02X}", d[0], d[1], d[2], d[3])
+    }
+}
+
+// ============================================================================
+// M03 Shared Conversation Model: Organization, Integration, Account, Case,
+// Participant, ChatBinding, ThreadKey, and MessageCopy
+// ============================================================================
+
+/// Tenant / organization boundary preventing cross-org identity, case, or binding leakage.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OrganizationId(String);
+
+impl OrganizationId {
+    /// Construct a validated non-empty organization identifier.
+    ///
+    /// # Errors
+    /// Returns [`ConversationModelError::EmptyIdentifier`] if `raw` is blank.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConversationModelError> {
+        let trimmed = raw.into().trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(ConversationModelError::EmptyIdentifier("org_id"));
+        }
+        Ok(Self(trimmed))
+    }
+
+    /// Borrow the underlying organization identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OrganizationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Specific platform integration / bot installation inside an organization (for example
+/// `"slack-acme-workspace"` vs `"slack-beta-workspace"`, or two distinct Telegram bots).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IntegrationId(String);
+
+impl IntegrationId {
+    /// Construct a validated non-empty integration identifier.
+    ///
+    /// # Errors
+    /// Returns [`ConversationModelError::EmptyIdentifier`] if `raw` is blank.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ConversationModelError> {
+        let trimmed = raw.into().trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(ConversationModelError::EmptyIdentifier("integration_id"));
+        }
+        Ok(Self(trimmed))
+    }
+
+    /// Borrow the underlying integration identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IntegrationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Channel-scoped chat/thread coordinates distinguishing multiple threads within the same
+/// Slack workspace, Discord server, or Telegram forum supergroup.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ThreadKey {
+    /// Platform chat / channel / room ID.
+    pub conversation_id: String,
+    /// Optional thread / topic / `thread_ts` discriminator inside `conversation_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+impl ThreadKey {
+    /// Construct a top-level conversation coordinate without a sub-thread.
+    #[must_use]
+    pub fn root(conversation_id: impl Into<String>) -> Self {
+        Self {
+            conversation_id: conversation_id.into(),
+            thread_id: None,
+        }
+    }
+
+    /// Construct a thread-scoped coordinate inside `conversation_id`.
+    #[must_use]
+    pub fn threaded(conversation_id: impl Into<String>, thread_id: impl Into<String>) -> Self {
+        Self {
+            conversation_id: conversation_id.into(),
+            thread_id: Some(thread_id.into()),
+        }
+    }
+}
+
+/// Logical role of a [`CaseParticipant`] inside a shared [`ConversationCase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticipantRole {
+    /// External customer; sees public messages only and never internal staff notes.
+    Client,
+    /// Support operator; sees all messages, can claim/assign cases, and post public or internal replies.
+    Operator,
+    /// Escalation engineer; sees internal/public case history and posts internal notes.
+    Engineer,
+    /// Automated workflow or system actor.
+    System,
+}
+
+impl ParticipantRole {
+    /// True when this role is permitted to view internal staff notes.
+    #[must_use]
+    pub const fn can_view_internal_notes(self) -> bool {
+        matches!(self, Self::Operator | Self::Engineer | Self::System)
+    }
+}
+
+/// Access status of a [`CaseParticipant`] (supports explicit revocation without deleting history).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticipantAccess {
+    /// Active member receiving eligible deliveries.
+    Active,
+    /// Access revoked; must not receive subsequent or queued internal deliveries.
+    Revoked,
+}
+
+/// Visibility boundary of a [`ChatBinding`] attached to a [`ConversationCase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingVisibility {
+    /// External client-facing chat (internal notes are strictly forbidden here).
+    ExternalClient,
+    /// Internal staff workspace/thread (may receive both public context and internal notes).
+    InternalStaff,
+}
+
+/// Account record owned by an [`OrganizationId`], aggregating one or more platform identities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    /// Owning organization boundary.
+    pub org_id: OrganizationId,
+    /// Organization-scoped account identifier (independent of individual cases).
+    pub account_id: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Platform user identities attached to this account.
+    #[serde(default)]
+    pub identities: Vec<ChannelUserId>,
+}
+
+/// Membership of one account inside a specific [`ConversationCase`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseParticipant {
+    /// Owning organization boundary.
+    pub org_id: OrganizationId,
+    /// Owning case identifier.
+    pub case_id: String,
+    /// Participating account identifier.
+    pub account_id: String,
+    /// Role governing message visibility and command authority.
+    pub role: ParticipantRole,
+    /// Current access state (`Active` or `Revoked`).
+    pub access: ParticipantAccess,
+}
+
+/// Concrete chat/thread destination bound to a [`ConversationCase`].
+///
+/// One case may hold multiple independent [`ChatBinding`]s on the exact same [`ChannelId`] and
+/// [`IntegrationId`] (for example two separate threads inside one Slack workspace).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatBinding {
+    /// Stable binding identifier unique within the case.
+    pub binding_id: String,
+    /// Owning organization boundary.
+    pub org_id: OrganizationId,
+    /// Specific bot/app integration owning this destination.
+    pub integration_id: IntegrationId,
+    /// Messaging platform (`telegram`, `slack`, `discord`, `web`, ...).
+    pub channel: ChannelId,
+    /// Chat and optional thread coordinates.
+    pub thread: ThreadKey,
+    /// External client vs internal staff visibility class.
+    pub visibility: BindingVisibility,
+    /// Optional participant account this binding directly represents (used for revocation checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_account_id: Option<String>,
+    /// Whether this binding currently accepts outbound deliveries.
+    pub active: bool,
+}
+
+/// Lifecycle state of one platform copy of a canonical case message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopySyncStatus {
+    /// Recorded locally, not yet queued.
+    Pending,
+    /// Queued in durable outbox for asynchronous delivery.
+    Queued,
+    /// Confirmed delivered to the destination binding.
+    Delivered,
+    /// Delivery failed non-ambiguously (retryable or dead-lettered).
+    Failed,
+    /// Ambiguous transport outcome requiring reconciliation.
+    Unknown,
+}
+
+/// Per-binding materialized copy of a canonical conversation message and its version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageCopy {
+    /// Canonical message identifier inside the case.
+    pub message_id: String,
+    /// Monotonic message version (`1` on creation, incremented on edit/delete).
+    pub version: u64,
+    /// Owning organization boundary.
+    pub org_id: OrganizationId,
+    /// Owning case identifier.
+    pub case_id: String,
+    /// Destination [`ChatBinding::binding_id`].
+    pub binding_id: String,
+    /// Destination integration ID (keeps remote IDs independent across integrations).
+    pub integration_id: IntegrationId,
+    /// Authoritative remote platform message ID (`None` if not yet delivered or adapter omits it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_message_id: Option<String>,
+    /// Authoritative remote thread/topic ID, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_thread_id: Option<String>,
+    /// Current copy delivery status.
+    pub status: CopySyncStatus,
+}
+
+/// Shared conversation / support case separating account, case, participants, bindings, and copies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationCase {
+    /// Owning organization boundary.
+    pub org_id: OrganizationId,
+    /// Case identifier unique within `org_id`.
+    pub case_id: String,
+    /// Primary client account that opened this case (one client may hold many cases).
+    pub client_account_id: String,
+    /// Short subject/title of the case.
+    pub subject: String,
+    /// Participants keyed by `account_id`.
+    #[serde(default)]
+    pub participants: BTreeMap<String, CaseParticipant>,
+    /// Bound chats/threads keyed by `binding_id`.
+    #[serde(default)]
+    pub bindings: BTreeMap<String, ChatBinding>,
+    /// Per-binding message copies keyed by `(message_id, binding_id)`.
+    #[serde(default)]
+    pub copies: Vec<MessageCopy>,
+}
+
+impl ConversationCase {
+    /// Canonical [`OmniKey::SharedCase`] for this case.
+    #[must_use]
+    pub fn omni_key(&self) -> OmniKey {
+        OmniKey::shared_case(self.org_id.as_str(), self.case_id.clone())
+    }
+
+    /// Return all active bindings eligible to receive either a public message or an internal note,
+    /// enforcing both [`BindingVisibility`] and active [`CaseParticipant`] revocation rules.
+    #[must_use]
+    pub fn eligible_bindings(&self, visibility: BindingVisibility) -> Vec<&ChatBinding> {
+        self.bindings
+            .values()
+            .filter(|b| {
+                if !b.active {
+                    return false;
+                }
+                if visibility == BindingVisibility::InternalStaff
+                    && b.visibility != BindingVisibility::InternalStaff
+                {
+                    return false;
+                }
+                if let Some(acc) = &b.owner_account_id
+                    && let Some(part) = self.participants.get(acc)
+                {
+                    if part.access != ParticipantAccess::Active {
+                        return false;
+                    }
+                    if visibility == BindingVisibility::InternalStaff
+                        && !part.role.can_view_internal_notes()
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+}
+
+/// Validation and isolation errors for the shared conversation model (`M03`).
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConversationModelError {
+    /// A required identifier (`org_id`, `integration_id`, `case_id`, etc.) was empty.
+    #[error("identifier `{0}` must not be empty")]
+    EmptyIdentifier(&'static str),
+    /// Attempted to mix resources belonging to two different organizations.
+    #[error("cross-organization access denied: expected `{expected}`, got `{got}`")]
+    OrganizationMismatch {
+        /// Owning organization of the target resource.
+        expected: String,
+        /// Conflicting organization supplied by the caller or record.
+        got: String,
+    },
+    /// Case already exists under `(org_id, case_id)`.
+    #[error("case `{case_id}` already exists in organization `{org_id}`")]
+    DuplicateCase {
+        /// Organization ID.
+        org_id: String,
+        /// Case ID.
+        case_id: String,
+    },
+    /// Case not found inside the requested organization.
+    #[error("case `{case_id}` not found in organization `{org_id}`")]
+    CaseNotFound {
+        /// Organization ID.
+        org_id: String,
+        /// Case ID.
+        case_id: String,
+    },
+    /// Binding coordinates `(integration_id, channel, thread)` are already attached to another case.
+    #[error("binding `{binding_id}` conflicts with an existing binding in organization `{org_id}`")]
+    DuplicateBinding {
+        /// Organization ID.
+        org_id: String,
+        /// Binding ID or coordinate label.
+        binding_id: String,
+    },
+}
+
+/// Organization-isolated directory managing accounts, shared cases, participants, bindings,
+/// and per-binding message copies while remaining orthogonal to [`IdentityLinker`].
+#[derive(Clone, Debug, Default)]
+pub struct ConversationDirectory {
+    accounts: BTreeMap<(OrganizationId, String), AccountRecord>,
+    cases: BTreeMap<(OrganizationId, String), ConversationCase>,
+    binding_index: BTreeMap<(OrganizationId, IntegrationId, ChannelId, ThreadKey), String>,
+}
+
+impl ConversationDirectory {
+    /// Create an empty conversation directory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register or update an organization-scoped account record.
+    ///
+    /// # Errors
+    /// Returns [`ConversationModelError::EmptyIdentifier`] if `account.account_id` is blank.
+    pub fn upsert_account(&mut self, account: AccountRecord) -> Result<(), ConversationModelError> {
+        if account.account_id.trim().is_empty() {
+            return Err(ConversationModelError::EmptyIdentifier("account_id"));
+        }
+        self.accounts.insert(
+            (account.org_id.clone(), account.account_id.clone()),
+            account,
+        );
+        Ok(())
+    }
+
+    /// Open a new [`ConversationCase`] scoped strictly to `org_id`.
+    ///
+    /// One client account may own arbitrarily many independent cases inside the same organization.
+    ///
+    /// # Errors
+    /// Returns an error if `case_id` / `client_account_id` is empty or the case already exists.
+    pub fn create_case(
+        &mut self,
+        org_id: OrganizationId,
+        case_id: impl Into<String>,
+        client_account_id: impl Into<String>,
+        subject: impl Into<String>,
+    ) -> Result<&ConversationCase, ConversationModelError> {
+        let case_id = case_id.into().trim().to_owned();
+        let client_account_id = client_account_id.into().trim().to_owned();
+        if case_id.is_empty() {
+            return Err(ConversationModelError::EmptyIdentifier("case_id"));
+        }
+        if client_account_id.is_empty() {
+            return Err(ConversationModelError::EmptyIdentifier("client_account_id"));
+        }
+        let key = (org_id.clone(), case_id.clone());
+        if self.cases.contains_key(&key) {
+            return Err(ConversationModelError::DuplicateCase {
+                org_id: org_id.to_string(),
+                case_id,
+            });
+        }
+        let mut participants = BTreeMap::new();
+        participants.insert(
+            client_account_id.clone(),
+            CaseParticipant {
+                org_id: org_id.clone(),
+                case_id: case_id.clone(),
+                account_id: client_account_id.clone(),
+                role: ParticipantRole::Client,
+                access: ParticipantAccess::Active,
+            },
+        );
+        let record = ConversationCase {
+            org_id,
+            case_id,
+            client_account_id,
+            subject: subject.into(),
+            participants,
+            bindings: BTreeMap::new(),
+            copies: Vec::new(),
+        };
+        self.cases.insert(key.clone(), record);
+        Ok(&self.cases[&key])
+    }
+
+    /// Look up one case strictly within `org_id`.
+    #[must_use]
+    pub fn case(&self, org_id: &OrganizationId, case_id: &str) -> Option<&ConversationCase> {
+        self.cases.get(&(org_id.clone(), case_id.to_owned()))
+    }
+
+    /// List all cases belonging to `client_account_id` strictly within `org_id`.
+    #[must_use]
+    pub fn cases_for_client(
+        &self,
+        org_id: &OrganizationId,
+        client_account_id: &str,
+    ) -> Vec<&ConversationCase> {
+        self.cases
+            .iter()
+            .filter(|((o, _), c)| o == org_id && c.client_account_id == client_account_id)
+            .map(|(_, c)| c)
+            .collect()
+    }
+
+    /// Add or update a participant on a case, rejecting cross-organization mismatches.
+    ///
+    /// # Errors
+    /// Returns [`ConversationModelError::OrganizationMismatch`] or [`ConversationModelError::CaseNotFound`].
+    pub fn upsert_participant(
+        &mut self,
+        org_id: &OrganizationId,
+        participant: CaseParticipant,
+    ) -> Result<(), ConversationModelError> {
+        if &participant.org_id != org_id {
+            return Err(ConversationModelError::OrganizationMismatch {
+                expected: org_id.to_string(),
+                got: participant.org_id.to_string(),
+            });
+        }
+        let case = self
+            .cases
+            .get_mut(&(org_id.clone(), participant.case_id.clone()))
+            .ok_or_else(|| ConversationModelError::CaseNotFound {
+                org_id: org_id.to_string(),
+                case_id: participant.case_id.clone(),
+            })?;
+        case.participants
+            .insert(participant.account_id.clone(), participant);
+        Ok(())
+    }
+
+    /// Revoke a participant's active access on a case without erasing historical records.
+    ///
+    /// # Errors
+    /// Returns [`ConversationModelError::CaseNotFound`] if the case does not exist in `org_id`.
+    pub fn revoke_participant(
+        &mut self,
+        org_id: &OrganizationId,
+        case_id: &str,
+        account_id: &str,
+    ) -> Result<bool, ConversationModelError> {
+        let case = self
+            .cases
+            .get_mut(&(org_id.clone(), case_id.to_owned()))
+            .ok_or_else(|| ConversationModelError::CaseNotFound {
+                org_id: org_id.to_string(),
+                case_id: case_id.to_owned(),
+            })?;
+        if let Some(participant) = case.participants.get_mut(account_id) {
+            participant.access = ParticipantAccess::Revoked;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Attach a [`ChatBinding`] to `(org_id, case_id)`.
+    ///
+    /// Supports attaching multiple distinct threads inside the same `(integration_id, channel)`
+    /// to one case while preventing two cases from colliding on the exact same thread coordinate.
+    ///
+    /// # Errors
+    /// Returns [`ConversationModelError::OrganizationMismatch`], [`ConversationModelError::CaseNotFound`],
+    /// or [`ConversationModelError::DuplicateBinding`].
+    pub fn attach_binding(
+        &mut self,
+        org_id: &OrganizationId,
+        case_id: &str,
+        binding: ChatBinding,
+    ) -> Result<(), ConversationModelError> {
+        if &binding.org_id != org_id {
+            return Err(ConversationModelError::OrganizationMismatch {
+                expected: org_id.to_string(),
+                got: binding.org_id.to_string(),
+            });
+        }
+        if binding.binding_id.trim().is_empty() {
+            return Err(ConversationModelError::EmptyIdentifier("binding_id"));
+        }
+        let idx_key = (
+            org_id.clone(),
+            binding.integration_id.clone(),
+            binding.channel.clone(),
+            binding.thread.clone(),
+        );
+        if let Some(existing_case) = self.binding_index.get(&idx_key)
+            && existing_case != case_id
+        {
+            return Err(ConversationModelError::DuplicateBinding {
+                org_id: org_id.to_string(),
+                binding_id: binding.binding_id,
+            });
+        }
+        let case = self
+            .cases
+            .get_mut(&(org_id.clone(), case_id.to_owned()))
+            .ok_or_else(|| ConversationModelError::CaseNotFound {
+                org_id: org_id.to_string(),
+                case_id: case_id.to_owned(),
+            })?;
+        case.bindings.insert(binding.binding_id.clone(), binding);
+        self.binding_index.insert(idx_key, case_id.to_owned());
+        Ok(())
+    }
+
+    /// Resolve which case inside `org_id` owns `(integration_id, channel, thread)`.
+    #[must_use]
+    pub fn find_case_by_binding(
+        &self,
+        org_id: &OrganizationId,
+        integration_id: &IntegrationId,
+        channel: &ChannelId,
+        thread: &ThreadKey,
+    ) -> Option<&ConversationCase> {
+        let case_id = self.binding_index.get(&(
+            org_id.clone(),
+            integration_id.clone(),
+            channel.clone(),
+            thread.clone(),
+        ))?;
+        self.case(org_id, case_id)
+    }
+
+    /// Record or update a per-binding [`MessageCopy`] on `(org_id, case_id)`.
+    ///
+    /// # Errors
+    /// Returns [`ConversationModelError::OrganizationMismatch`] or [`ConversationModelError::CaseNotFound`].
+    pub fn record_copy(
+        &mut self,
+        org_id: &OrganizationId,
+        copy: MessageCopy,
+    ) -> Result<(), ConversationModelError> {
+        if &copy.org_id != org_id {
+            return Err(ConversationModelError::OrganizationMismatch {
+                expected: org_id.to_string(),
+                got: copy.org_id.to_string(),
+            });
+        }
+        let case = self
+            .cases
+            .get_mut(&(org_id.clone(), copy.case_id.clone()))
+            .ok_or_else(|| ConversationModelError::CaseNotFound {
+                org_id: org_id.to_string(),
+                case_id: copy.case_id.clone(),
+            })?;
+        if let Some(existing) = case
+            .copies
+            .iter_mut()
+            .find(|c| c.message_id == copy.message_id && c.binding_id == copy.binding_id)
+        {
+            *existing = copy;
+        } else {
+            case.copies.push(copy);
+        }
+        Ok(())
     }
 }
