@@ -3,6 +3,115 @@
 //! A worker can run the same pure [aggregate](Aggregate) behind a replicated inbox.
 //! In that case the log owns receipts, state and outgoing events. The local
 //! [entity](Entity) keeps these in memory for one increasing command stream.
+//!
+//! ## Architectural contracts
+//!
+//! Every domain modeled with [`Aggregate`] declares an explicit [`DomainContract`]:
+//! - a single authoritative **data owner** keyed by [`Address`];
+//! - typed **commands**, immutable **events**, and deterministic **rejections**;
+//! - **allowed effects** ([`EffectClass`]) emitted only after fact commit (never inside `decide`
+//!   or `evolve`);
+//! - verifiable **invariants** with concrete counterexamples covering [`ContractViolationKind::Model`],
+//!   [`ContractViolationKind::DistributedExecution`], and [`ContractViolationKind::DataAccess`].
+//!
+//! See `docs/architecture/example-contracts.md` for the two reference contracts
+//! (**Support Case** and **Room Reservation**) verified in `crates/core/tests/domain_contracts.rs`.
+
+/// Allowed side-effect boundary attached to a committed domain event.
+///
+/// [`Aggregate::decide`] and [`Aggregate::evolve`] remain pure (no I/O, no wall-clock reads,
+/// no cross-entity queries). Effects execute only after the resulting fact is durably committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EffectClass {
+    /// No external effect beyond recording the fact and updating the owning aggregate's state.
+    PureStateOnly,
+    /// Enqueue an idempotent, fenced delivery job into the aggregate's committed outbox.
+    CommittedOutboxJob,
+    /// Schedule or cancel a durable revision-guarded timer addressed back to the same aggregate.
+    DurableRevisionTimer,
+    /// Publish an immutable domain fact for asynchronous read-model projections or sagas.
+    DomainFactPublication,
+}
+
+/// Axis along which an architectural contract can be violated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContractViolationKind {
+    /// Violates a domain state, role, visibility, or transition invariant inside `decide`/`evolve`.
+    Model,
+    /// Violates single-writer ownership, fencing, idempotency, retry, or stale-timer ordering.
+    DistributedExecution,
+    /// Violates tenant/organization isolation, owner-only writes, or atomic storage boundaries.
+    DataAccess,
+}
+
+/// Concrete counterexample demonstrating what a compliant host or aggregate must reject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContractCounterexample {
+    /// Failure axis covered by this counterexample.
+    pub kind: ContractViolationKind,
+    /// Short stable identifier for traceability in specs and tests.
+    pub id: &'static str,
+    /// Forbidden scenario and expected rejection or isolation behavior.
+    pub scenario: &'static str,
+}
+
+/// Static architectural contract describing one [`Aggregate`] family.
+///
+/// Usable in `#![no_std]` code without heap allocation so runtime metadata and boundary
+/// verifiers can inspect declared owners, commands, events, effects, invariants, and
+/// required counterexamples directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainContract {
+    /// Stable contract name (for example `"support.case"` or `"booking.room"`).
+    pub name: &'static str,
+    /// Distinct [`Address::namespace`] owned exclusively by this aggregate family.
+    pub namespace: u64,
+    /// Authoritative data owner description (key shape and single-writer boundary).
+    pub data_owner: &'static str,
+    /// Named command variants accepted by `decide`.
+    pub commands: &'static [&'static str],
+    /// Named immutable fact variants emitted by `decide` and replayed by `evolve`.
+    pub events: &'static [&'static str],
+    /// Post-commit side-effect classes permitted for this aggregate.
+    pub allowed_effects: &'static [EffectClass],
+    /// Domain, execution, and data-access invariants enforced by this contract.
+    pub invariants: &'static [&'static str],
+    /// Canonical end-to-end success outcome.
+    pub success_outcome: &'static str,
+    /// Counterexamples covering model, distributed execution, and data access.
+    pub counterexamples: &'static [ContractCounterexample],
+}
+
+impl DomainContract {
+    /// Returns `true` when the contract declares non-empty commands, events, invariants,
+    /// and at least one counterexample for every [`ContractViolationKind`].
+    #[must_use]
+    pub fn has_complete_counterexample_coverage(&self) -> bool {
+        if self.name.is_empty()
+            || self.data_owner.is_empty()
+            || self.commands.is_empty()
+            || self.events.is_empty()
+            || self.allowed_effects.is_empty()
+            || self.invariants.is_empty()
+            || self.success_outcome.is_empty()
+        {
+            return false;
+        }
+        let has_model = self
+            .counterexamples
+            .iter()
+            .any(|c| c.kind == ContractViolationKind::Model);
+        let has_dist = self
+            .counterexamples
+            .iter()
+            .any(|c| c.kind == ContractViolationKind::DistributedExecution);
+        let has_data = self
+            .counterexamples
+            .iter()
+            .any(|c| c.kind == ContractViolationKind::DataAccess);
+        has_model && has_dist && has_data
+    }
+}
 
 /// Stable identity, independent of the current connection, process or worker.
 /// Allocate a distinct namespace for each application and aggregate kind.
