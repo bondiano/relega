@@ -9,7 +9,7 @@ use std::sync::Arc;
 use relega_omni::{
     ChannelCapabilities, ChannelId, ChannelPeer, OmniAttachment, OmniAttachmentKind,
     OmniChannelAdapter, OmniEvent, OmniForm, OmniFuture, OmniMediaSource, OmniPushSink, OmniReply,
-    OmniStreamSpec,
+    OmniStreamSpec, PushDeliveryStatus,
 };
 use serde_json::{Value, json};
 
@@ -332,6 +332,30 @@ impl<T: SlackTransport> SlackChannelAdapter<T> {
         self
     }
 
+    /// Deliver one ordered slice of portable [`OmniReply`] items to `peer`, returning the last
+    /// authoritative `(remote_message_ts, remote_thread_ts)` receipt when posted via `chat.postMessage`.
+    ///
+    /// # Errors
+    /// Returns [`SlackError`] if any Slack Web API call fails.
+    pub async fn deliver_replies_with_receipt(
+        &self,
+        peer: &ChannelPeer,
+        replies: &[OmniReply],
+    ) -> Result<(Option<String>, Option<String>), SlackError> {
+        let mut last_ts: Option<String> = None;
+        let mut last_thread_ts: Option<String> = peer.thread_id.clone();
+        for reply in replies {
+            let (ts, thread_ts) = self.deliver_one(peer, reply).await?;
+            if ts.is_some() {
+                last_ts = ts;
+            }
+            if thread_ts.is_some() {
+                last_thread_ts = thread_ts;
+            }
+        }
+        Ok((last_ts, last_thread_ts))
+    }
+
     /// Deliver one ordered slice of portable [`OmniReply`] items to `peer`.
     ///
     /// # Errors
@@ -341,9 +365,7 @@ impl<T: SlackTransport> SlackChannelAdapter<T> {
         peer: &ChannelPeer,
         replies: &[OmniReply],
     ) -> Result<(), SlackError> {
-        for reply in replies {
-            self.deliver_one(peer, reply).await?;
-        }
+        let _ = self.deliver_replies_with_receipt(peer, replies).await?;
         Ok(())
     }
 
@@ -353,7 +375,7 @@ impl<T: SlackTransport> SlackChannelAdapter<T> {
         slack_opts: &SlackOptions,
         text: String,
         blocks: Vec<Value>,
-    ) -> Result<(), SlackError> {
+    ) -> Result<(Option<String>, Option<String>), SlackError> {
         let thread_ts = slack_opts
             .thread_ts
             .clone()
@@ -366,39 +388,44 @@ impl<T: SlackTransport> SlackChannelAdapter<T> {
                     user: peer.user.raw_id().to_owned(),
                     text,
                     blocks,
-                    thread_ts,
+                    thread_ts: thread_ts.clone(),
                 })
                 .await?;
+            Ok((None, thread_ts))
         } else {
-            let _ = self
+            let receipt = self
                 .client
                 .post_message(&PostMessageRequest {
                     channel: peer.conversation_id.clone(),
                     text,
                     blocks,
-                    thread_ts,
+                    thread_ts: thread_ts.clone(),
                     reply_broadcast: slack_opts.reply_broadcast,
                     unfurl_links: slack_opts.unfurl_links,
                     unfurl_media: slack_opts.unfurl_media,
                 })
                 .await?;
+            Ok((Some(receipt.ts), thread_ts))
         }
-        Ok(())
     }
 
-    async fn deliver_one(&self, peer: &ChannelPeer, reply: &OmniReply) -> Result<(), SlackError> {
+    async fn deliver_one(
+        &self,
+        peer: &ChannelPeer,
+        reply: &OmniReply,
+    ) -> Result<(Option<String>, Option<String>), SlackError> {
         match reply {
             OmniReply::Text { text, options } => {
                 let slack_opts: SlackOptions = options.ext();
                 let mrkdwn = render_rich_text_mrkdwn(text);
                 self.post_message_or_ephemeral(peer, &slack_opts, mrkdwn, Vec::new())
-                    .await?;
+                    .await
             }
             OmniReply::Screen(screen) => {
                 let slack_opts: SlackOptions = screen.options.ext();
                 let (fallback, blocks) = render_screen_blocks(screen);
                 self.post_message_or_ephemeral(peer, &slack_opts, fallback, blocks)
-                    .await?;
+                    .await
             }
             OmniReply::Form(form) => {
                 let meta = json!({
@@ -409,20 +436,17 @@ impl<T: SlackTransport> SlackChannelAdapter<T> {
                 let fallback = form
                     .render_telegram_prompt(0)
                     .unwrap_or_else(|| format!("Form: {}", form.title));
-                self.post_message_or_ephemeral(
-                    peer,
-                    &SlackOptions::default(),
-                    fallback,
-                    Vec::new(),
-                )
-                .await?;
+                let receipt = self
+                    .post_message_or_ephemeral(peer, &SlackOptions::default(), fallback, Vec::new())
+                    .await?;
                 let _ = render_form_modal_view(form, Some(&meta));
+                Ok(receipt)
             }
             OmniReply::Notice { text, options, .. } => {
                 let mut slack_opts: SlackOptions = options.ext();
                 slack_opts.ephemeral = true;
                 self.post_message_or_ephemeral(peer, &slack_opts, text.to_plain_text(), Vec::new())
-                    .await?;
+                    .await
             }
             OmniReply::Attachment {
                 attachment,
@@ -434,13 +458,13 @@ impl<T: SlackTransport> SlackChannelAdapter<T> {
                     .clone()
                     .unwrap_or_else(|| format!("[attachment: {:?}]", attachment.kind));
                 self.post_message_or_ephemeral(peer, &slack_opts, desc, Vec::new())
-                    .await?;
+                    .await
             }
             OmniReply::Stream(spec) => {
                 self.deliver_stream(peer, spec).await?;
+                Ok((None, peer.thread_id.clone()))
             }
         }
-        Ok(())
     }
 
     /// Open a native Slack Modal (`views.open`) for `form` using an interaction `trigger_id`.
@@ -551,6 +575,36 @@ impl<T: SlackTransport + 'static> OmniPushSink for SlackChannelAdapter<T> {
             self.deliver_replies(peer, replies)
                 .await
                 .map_err(|err| err.to_string())
+        })
+    }
+
+    fn deliver_push_receipt<'a>(
+        &'a self,
+        peer: &'a ChannelPeer,
+        replies: &'a [OmniReply],
+    ) -> OmniFuture<'a, PushDeliveryStatus> {
+        Box::pin(async move {
+            match self.deliver_replies_with_receipt(peer, replies).await {
+                Ok((remote_message_id, remote_thread_id)) => PushDeliveryStatus::Delivered {
+                    remote_message_id,
+                    remote_thread_id,
+                },
+                Err(SlackError::Api { code, .. })
+                    if matches!(
+                        code.as_str(),
+                        "channel_not_found" | "not_in_channel" | "is_archived"
+                    ) =>
+                {
+                    PushDeliveryStatus::Failed {
+                        error: code,
+                        retryable: false,
+                    }
+                }
+                Err(err) => PushDeliveryStatus::Failed {
+                    error: err.to_string(),
+                    retryable: true,
+                },
+            }
         })
     }
 }

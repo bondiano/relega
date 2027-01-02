@@ -15,6 +15,7 @@ pub mod prelude;
 pub mod runners;
 pub mod runtime;
 pub mod stream;
+pub mod support;
 mod sync;
 pub mod ui;
 
@@ -56,6 +57,12 @@ pub use runtime::{
     web_event_from_json,
 };
 pub use stream::{OmniStreamCollector, OmniStreamConfig, OmniStreamFrame, OmniStreamSpec};
+pub use support::{
+    CaseMessage, CaseStatus, DeliveryJob, DeliveryStepOutcome, ReconcileDeliveryAction,
+    RemoteCopyLink, RemoteLookupKey, RemoteMessageRef, SupportCase, SupportCaseHost,
+    SupportCommand, SupportDeliveryMeta, SupportDeliveryWorker, SupportEvent, SupportHostError,
+    SupportRejection, SupportSubmitOutcome,
+};
 pub use ui::{
     ChannelOptionExt, ChannelOptions, DiscordOptions, OmniAttachment, OmniAttachmentKind,
     OmniButton, OmniButtonStyle, OmniForm, OmniFormField, OmniFormFieldKind, OmniMediaSource,

@@ -44,9 +44,15 @@ tracing = { workspace = true, optional = true }
 [dev-dependencies]
 http-body-util = "0.1"
 pretty_assertions.workspace = true
+relega-sqlite.workspace = true
 relega-storage.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tower = "0.5"
+
+[[example]]
+name = "telegram_slack_bridge"
+required-features = ["omni"]
 
 [[test]]
 name = "slack_e2e"

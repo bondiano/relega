@@ -886,7 +886,9 @@ fn permitted_addon(from: &str, to: &str, kind: &str, optional: bool) -> Option<b
                         "dev",
                         "http-body-util"
                             | "pretty_assertions"
+                            | "relega-sqlite"
                             | "relega-storage"
+                            | "tempfile"
                             | "tokio"
                             | "tower"
                     )

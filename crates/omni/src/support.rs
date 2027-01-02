@@ -1,0 +1,2221 @@
+//! Durable multi-channel support conversation aggregate (`SupportCase`), atomic
+//! outbox commit host (`SupportCaseHost`), and separated delivery/reconciliation worker
+//! (`SupportDeliveryWorker`) covering `M04`, `M05`, and `M06`.
+//!
+//! # Guarantees
+//! - **RBAC & audience isolation (`M04`)**: concurrent `Assign` commits at most one owner;
+//!   unauthorized roles, revoked participants, closed cases, and cross-organization commands
+//!   are rejected before mutating state; internal staff notes never generate delivery jobs
+//!   for external client bindings.
+//! - **Atomic history + outbox commit (`M05`)**: each accepted command persists updated case
+//!   history, monotonic version, domain fact, and all authorized recipient delivery jobs in
+//!   one [`DurableHost::complete_turn`](relega_storage::DurableHost::complete_turn) transaction,
+//!   strictly separated from network delivery; duplicate inputs emit zero extra jobs; direct
+//!   triggers and queue workers share durable effect claims and never double-send.
+//! - **Origin/copy/reply & echo ledger (`M06`)**: tracks `(integration_id, channel,
+//!   conversation_id, remote_message_id)` independently per integration, resolves cross-channel
+//!   replies to the target platform's remote message ID, suppresses echoes and post-restart
+//!   event replays, and surfaces crash-between-send-and-ID-write as `Unknown` requiring
+//!   reconciliation rather than blind resend.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use relega_core::domain::Aggregate;
+use relega_core::messaging::{AckStatus, DeliveryPolicy};
+use relega_storage::{
+    AdmitOutcome, AdmitRequest, DurableEffectId, DurableError, DurableHost as _, DynDurableHost,
+    EffectStatus, FactSpec, OutboxRecord, OutboxSpec, ReconcileAction, TurnCommit, TurnCommitKind,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use thiserror::Error;
+
+use crate::channel::{
+    BindingVisibility, CaseParticipant, ChannelId, ChannelPeer, ChannelUserId, ChatBinding,
+    CopySyncStatus, IntegrationId, MessageCopy, OmniKey, OrganizationId, ParticipantAccess,
+    ParticipantRole,
+};
+use crate::runtime::{OmniPushSink, OmniReply, PushDeliveryStatus};
+use crate::sync::KeyMutex;
+use crate::ui::{ChannelOptionExt, ChannelOptions, OmniRichText};
+
+const SUPPORT_CMD_CODEC: &str = "relega.support.cmd.v1";
+const SUPPORT_SCHEMA_VERSION: u32 = 1;
+const SUPPORT_INBOX_CAPACITY: usize = 128;
+
+/// Authoritative platform message reference scoped by integration, channel, and chat.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RemoteMessageRef {
+    /// Owning platform integration ID (keeps IDs independent across bots/workspaces).
+    pub integration_id: IntegrationId,
+    /// Originating or destination channel (`telegram`, `slack`, `discord`, `web`, ...).
+    pub channel: ChannelId,
+    /// Platform chat / channel / room ID.
+    pub conversation_id: String,
+    /// Optional thread / forum topic / `thread_ts` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Platform-native message identifier.
+    pub remote_message_id: String,
+}
+
+/// Lookup key indexing remote message IDs independently per integration and conversation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RemoteLookupKey {
+    /// Owning platform integration ID.
+    pub integration_id: IntegrationId,
+    /// Platform channel ID.
+    pub channel: ChannelId,
+    /// Platform conversation / chat ID.
+    pub conversation_id: String,
+    /// Platform-native message ID.
+    pub remote_message_id: String,
+}
+
+impl RemoteLookupKey {
+    /// Build a lookup key from a [`RemoteMessageRef`].
+    #[must_use]
+    pub fn from_ref(remote: &RemoteMessageRef) -> Self {
+        Self {
+            integration_id: remote.integration_id.clone(),
+            channel: remote.channel.clone(),
+            conversation_id: remote.conversation_id.clone(),
+            remote_message_id: remote.remote_message_id.clone(),
+        }
+    }
+}
+
+/// Mapping from a remote platform message back to its canonical case message and binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCopyLink {
+    /// Canonical case message ID.
+    pub message_id: String,
+    /// Case [`ChatBinding::binding_id`] owning this copy or origin.
+    pub binding_id: String,
+    /// Message version recorded for this remote ID.
+    pub version: u64,
+    /// True when this remote message was created by our own outbound delivery worker.
+    pub is_outbound_copy: bool,
+}
+
+/// Lifecycle status of a [`SupportCase`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseStatus {
+    /// Case accepts commands and replies from authorized active participants.
+    #[default]
+    Open,
+    /// Case is closed; new replies and internal notes are rejected.
+    Closed,
+}
+
+/// Canonical committed message entry inside a [`SupportCase`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseMessage {
+    /// Canonical message identifier unique within the case.
+    pub message_id: String,
+    /// Monotonic message content version (`1` on creation).
+    pub version: u64,
+    /// Case version at which this message was created (used for revocation visibility bounds).
+    pub created_at_case_version: u64,
+    /// Authoring participant account ID.
+    pub author_account_id: String,
+    /// Audience visibility (`ExternalClient` = public; `InternalStaff` = internal note).
+    pub visibility: BindingVisibility,
+    /// Message body text.
+    pub text: String,
+    /// Optional canonical `message_id` inside this case being replied to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    /// Optional originating binding ID (excluded from outbound fan-out to avoid self-echo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_binding_id: Option<String>,
+    /// Optional authoritative remote message coordinates where this message originated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_remote: Option<RemoteMessageRef>,
+    /// Soft-delete flag reserved for versioned delete semantics.
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// Pure, serializable support conversation aggregate implementing [`Aggregate`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupportCase {
+    /// Owning organization boundary (`None` until `OpenCase` commits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<OrganizationId>,
+    /// Case identifier unique within `org_id`.
+    #[serde(default)]
+    pub case_id: String,
+    /// Client account ID that opened this case.
+    #[serde(default)]
+    pub client_account_id: String,
+    /// Short subject line of the case.
+    #[serde(default)]
+    pub subject: String,
+    /// Current lifecycle status (`Open` or `Closed`).
+    #[serde(default)]
+    pub status: CaseStatus,
+    /// Monotonic case version incremented on every committed event.
+    #[serde(default)]
+    pub version: u64,
+    /// Currently assigned operator account ID, if claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_account_id: Option<String>,
+    /// Case participants keyed by `account_id`.
+    #[serde(default)]
+    pub participants: BTreeMap<String, CaseParticipant>,
+    /// Case version at which a revoked participant lost access (limits visible history).
+    #[serde(default)]
+    pub revoked_at_version: BTreeMap<String, u64>,
+    /// Bound destination chats/threads keyed by `binding_id`.
+    #[serde(default)]
+    pub bindings: BTreeMap<String, ChatBinding>,
+    /// Ordered canonical message history.
+    #[serde(default)]
+    pub messages: Vec<CaseMessage>,
+    /// Per-binding copies keyed by `(message_id, binding_id)`.
+    #[serde(default, with = "btreemap_entries")]
+    pub copies: BTreeMap<(String, String), MessageCopy>,
+    /// Remote ID index scoped by `(integration_id, channel, conversation_id, remote_message_id)`.
+    #[serde(default, with = "btreemap_entries")]
+    pub remote_index: BTreeMap<RemoteLookupKey, RemoteCopyLink>,
+    /// Inbound remote event IDs already applied, persisted for post-restart replay detection.
+    #[serde(default)]
+    pub seen_remote_events: BTreeSet<(IntegrationId, String)>,
+}
+
+impl SupportCase {
+    /// True once `OpenCase` has initialized this aggregate.
+    #[must_use]
+    pub const fn is_initialized(&self) -> bool {
+        self.org_id.is_some()
+    }
+
+    /// Canonical [`OmniKey::SharedCase`] for this initialized case.
+    #[must_use]
+    pub fn omni_key(&self) -> Option<OmniKey> {
+        self.org_id
+            .as_ref()
+            .map(|org| OmniKey::shared_case(org.as_str(), self.case_id.clone()))
+    }
+
+    /// Return all messages visible to `account_id` honoring role visibility and revocation cutoff.
+    #[must_use]
+    pub fn visible_messages_for(&self, account_id: &str) -> Vec<&CaseMessage> {
+        let Some(part) = self.participants.get(account_id) else {
+            return Vec::new();
+        };
+        let revoked_cutoff = self.revoked_at_version.get(account_id).copied();
+        self.messages
+            .iter()
+            .filter(|msg| {
+                if let Some(cutoff) = revoked_cutoff
+                    && msg.created_at_case_version >= cutoff
+                {
+                    return false;
+                }
+                if msg.visibility == BindingVisibility::InternalStaff {
+                    part.role.can_view_internal_notes()
+                } else {
+                    true
+                }
+            })
+            .collect()
+    }
+
+    /// Resolve a remote platform message reference to its canonical case `message_id`.
+    #[must_use]
+    pub fn resolve_canonical_message_id(&self, remote: &RemoteMessageRef) -> Option<&str> {
+        self.remote_index
+            .get(&RemoteLookupKey::from_ref(remote))
+            .map(|link| link.message_id.as_str())
+    }
+
+    /// Resolve the authoritative remote message ID of `message_id` on `binding_id` (checking
+    /// both the message's origin binding and any recorded delivered copy).
+    #[must_use]
+    pub fn remote_id_for_binding(&self, message_id: &str, binding_id: &str) -> Option<&str> {
+        if let Some(msg) = self.messages.iter().find(|m| m.message_id == message_id)
+            && msg.origin_binding_id.as_deref() == Some(binding_id)
+            && let Some(origin) = &msg.origin_remote
+        {
+            return Some(origin.remote_message_id.as_str());
+        }
+        self.copies
+            .get(&(message_id.to_owned(), binding_id.to_owned()))
+            .and_then(|copy| copy.remote_message_id.as_deref())
+    }
+
+    /// True if `remote` matches an already recorded message origin or outbound copy on the same
+    /// integration and conversation (echo or duplicate remote message).
+    #[must_use]
+    pub fn is_echo(&self, remote: &RemoteMessageRef) -> bool {
+        self.remote_index
+            .contains_key(&RemoteLookupKey::from_ref(remote))
+    }
+
+    /// True if `(integration_id, remote_event_id)` was already committed to this case.
+    #[must_use]
+    pub fn has_seen_remote_event(
+        &self,
+        integration_id: &IntegrationId,
+        remote_event_id: &str,
+    ) -> bool {
+        self.seen_remote_events
+            .contains(&(integration_id.clone(), remote_event_id.to_owned()))
+    }
+
+    /// Check whether `binding_id` is currently authorized to receive a message with `visibility`.
+    #[must_use]
+    pub fn check_binding_delivery_allowed(
+        &self,
+        binding_id: &str,
+        visibility: BindingVisibility,
+    ) -> bool {
+        let Some(binding) = self.bindings.get(binding_id) else {
+            return false;
+        };
+        if !binding.active {
+            return false;
+        }
+        if visibility == BindingVisibility::InternalStaff
+            && binding.visibility != BindingVisibility::InternalStaff
+        {
+            return false;
+        }
+        if let Some(owner) = &binding.owner_account_id
+            && let Some(part) = self.participants.get(owner)
+        {
+            if part.access != ParticipantAccess::Active {
+                return false;
+            }
+            if visibility == BindingVisibility::InternalStaff
+                && !part.role.can_view_internal_notes()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Return all active, authorized bindings eligible for outbound fan-out of a message with
+    /// `visibility`, excluding `origin_binding_id` to prevent self-echo.
+    #[must_use]
+    pub fn eligible_bindings_for(
+        &self,
+        visibility: BindingVisibility,
+        origin_binding_id: Option<&str>,
+    ) -> Vec<&ChatBinding> {
+        self.bindings
+            .values()
+            .filter(|binding| {
+                if origin_binding_id == Some(binding.binding_id.as_str()) {
+                    return false;
+                }
+                self.check_binding_delivery_allowed(&binding.binding_id, visibility)
+            })
+            .collect()
+    }
+
+    /// Build deterministic outbound [`DeliveryJob`]s for `message` against this post-event state.
+    #[must_use]
+    pub fn build_delivery_jobs_for(&self, message: &CaseMessage) -> Vec<DeliveryJob> {
+        let Some(org_id) = &self.org_id else {
+            return Vec::new();
+        };
+        self.eligible_bindings_for(message.visibility, message.origin_binding_id.as_deref())
+            .into_iter()
+            .map(|binding| {
+                let reply_to_remote = message
+                    .in_reply_to
+                    .as_deref()
+                    .and_then(|parent_id| {
+                        self.remote_id_for_binding(parent_id, &binding.binding_id)
+                    })
+                    .map(str::to_owned);
+                DeliveryJob {
+                    org_id: org_id.clone(),
+                    case_id: self.case_id.clone(),
+                    case_version: self.version,
+                    message_id: message.message_id.clone(),
+                    message_version: message.version,
+                    visibility: message.visibility,
+                    author_account_id: message.author_account_id.clone(),
+                    text: message.text.clone(),
+                    in_reply_to_message_id: message.in_reply_to.clone(),
+                    reply_to_remote_message_id: reply_to_remote,
+                    binding_id: binding.binding_id.clone(),
+                    integration_id: binding.integration_id.clone(),
+                    channel: binding.channel.clone(),
+                    conversation_id: binding.thread.conversation_id.clone(),
+                    thread_id: binding.thread.thread_id.clone(),
+                    owner_account_id: binding.owner_account_id.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn require_org(&self, org_id: &OrganizationId) -> Result<(), SupportRejection> {
+        let Some(expected) = &self.org_id else {
+            return Err(SupportRejection::NotInitialized);
+        };
+        if expected != org_id {
+            return Err(SupportRejection::OrganizationMismatch {
+                expected: expected.to_string(),
+                got: org_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn require_active_participant(
+        &self,
+        account_id: &str,
+    ) -> Result<&CaseParticipant, SupportRejection> {
+        let Some(part) = self.participants.get(account_id) else {
+            return Err(SupportRejection::UnknownParticipant {
+                account_id: account_id.to_owned(),
+            });
+        };
+        if part.access != ParticipantAccess::Active {
+            return Err(SupportRejection::ParticipantRevoked {
+                account_id: account_id.to_owned(),
+            });
+        }
+        Ok(part)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared validation helper for public reply and internal note commands"
+    )]
+    fn decide_message(
+        &self,
+        org_id: &OrganizationId,
+        actor_account_id: &str,
+        message_id: &str,
+        text: &str,
+        visibility: BindingVisibility,
+        in_reply_to: Option<&str>,
+        reply_to_remote: Option<&RemoteMessageRef>,
+        origin_binding_id: Option<&str>,
+        origin_remote: Option<&RemoteMessageRef>,
+        remote_event_id: Option<&str>,
+    ) -> Result<SupportEvent, SupportRejection> {
+        self.require_org(org_id)?;
+        let actor = self.require_active_participant(actor_account_id)?;
+        if self.status == CaseStatus::Closed {
+            return Err(SupportRejection::CaseClosed);
+        }
+        match visibility {
+            BindingVisibility::ExternalClient => {
+                // Clients, operators, engineers (when active), and system may post public replies;
+                // internal-note restrictions are enforced below.
+            }
+            BindingVisibility::InternalStaff => {
+                if !actor.role.can_view_internal_notes() {
+                    return Err(SupportRejection::ForbiddenRole {
+                        account_id: actor_account_id.to_owned(),
+                        role: actor.role,
+                        action: String::from("post_internal_note"),
+                    });
+                }
+            }
+        }
+        if text.trim().is_empty() {
+            return Err(SupportRejection::EmptyMessage);
+        }
+        if let Some(origin) = origin_remote {
+            if self.is_echo(origin) {
+                return Err(SupportRejection::EchoIgnored {
+                    remote_message_id: origin.remote_message_id.clone(),
+                });
+            }
+            if let Some(ev_id) = remote_event_id
+                && self.has_seen_remote_event(&origin.integration_id, ev_id)
+            {
+                return Err(SupportRejection::DuplicateRemoteEvent {
+                    integration_id: origin.integration_id.to_string(),
+                    remote_event_id: ev_id.to_owned(),
+                });
+            }
+        }
+        if self.messages.iter().any(|m| m.message_id == message_id) {
+            return Err(SupportRejection::DuplicateMessageId {
+                message_id: message_id.to_owned(),
+            });
+        }
+        if let Some(binding_id) = origin_binding_id
+            && !self.bindings.contains_key(binding_id)
+        {
+            return Err(SupportRejection::UnknownBinding {
+                binding_id: binding_id.to_owned(),
+            });
+        }
+
+        let resolved_reply_to = in_reply_to.map(str::to_owned).or_else(|| {
+            reply_to_remote
+                .and_then(|r| self.resolve_canonical_message_id(r))
+                .map(str::to_owned)
+        });
+        let next_version = self.version.saturating_add(1);
+        let remote_event_key = origin_remote
+            .zip(remote_event_id)
+            .map(|(origin, ev_id)| (origin.integration_id.clone(), ev_id.to_owned()));
+
+        Ok(SupportEvent::MessageRecorded {
+            message: CaseMessage {
+                message_id: message_id.to_owned(),
+                version: 1,
+                created_at_case_version: next_version,
+                author_account_id: actor_account_id.to_owned(),
+                visibility,
+                text: text.to_owned(),
+                in_reply_to: resolved_reply_to,
+                origin_binding_id: origin_binding_id.map(str::to_owned),
+                origin_remote: origin_remote.cloned(),
+                deleted: false,
+            },
+            case_version: next_version,
+            remote_event_key,
+        })
+    }
+}
+
+/// Typed command submitted to a [`SupportCase`] aggregate (`M04`–`M06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum SupportCommand {
+    /// Initialize a new organization-scoped support case with its opening customer participant.
+    OpenCase {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Case identifier unique within `org_id`.
+        case_id: String,
+        /// Opening client account ID.
+        client_account_id: String,
+        /// Case subject line.
+        subject: String,
+    },
+    /// Register or update a participant on this case.
+    UpsertParticipant {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Participant record.
+        participant: CaseParticipant,
+    },
+    /// Attach a channel chat/thread binding to this case.
+    AttachBinding {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Binding descriptor.
+        binding: ChatBinding,
+    },
+    /// Claim or assign the case to an active operator (single winner under concurrency).
+    Assign {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Operator or system account performing the assignment.
+        actor_account_id: String,
+        /// Target operator account ID being assigned.
+        assignee_account_id: String,
+        /// Optional optimistic case version check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<u64>,
+    },
+    /// Record a public message visible to customer and staff bindings.
+    PostPublicReply {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Author account ID.
+        actor_account_id: String,
+        /// Canonical message ID unique within the case.
+        message_id: String,
+        /// Message body text.
+        text: String,
+        /// Optional canonical parent `message_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<String>,
+        /// Optional platform-native reply target resolved via `remote_index`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_remote: Option<RemoteMessageRef>,
+        /// Optional originating binding ID (excluded from fan-out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_binding_id: Option<String>,
+        /// Optional authoritative remote message reference for origin indexing & echo checks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_remote: Option<RemoteMessageRef>,
+        /// Optional platform webhook/update event ID for restart-safe replay detection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_event_id: Option<String>,
+    },
+    /// Record an internal staff note strictly hidden from external client bindings.
+    PostInternalNote {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Author account ID (must be active `Operator`, `Engineer`, or `System`).
+        actor_account_id: String,
+        /// Canonical message ID unique within the case.
+        message_id: String,
+        /// Internal note body text.
+        text: String,
+        /// Optional canonical parent `message_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<String>,
+        /// Optional platform-native reply target resolved via `remote_index`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_remote: Option<RemoteMessageRef>,
+        /// Optional originating binding ID (excluded from fan-out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_binding_id: Option<String>,
+        /// Optional authoritative remote message reference for origin indexing & echo checks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_remote: Option<RemoteMessageRef>,
+        /// Optional platform webhook/update event ID for restart-safe replay detection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_event_id: Option<String>,
+    },
+    /// Revoke a participant's active access without deleting historical messages.
+    RevokeParticipant {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Operator or system account performing the revocation.
+        actor_account_id: String,
+        /// Account ID whose access is being revoked.
+        target_account_id: String,
+    },
+    /// Close the case so subsequent replies/notes are rejected.
+    CloseCase {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Operator or system account closing the case.
+        actor_account_id: String,
+    },
+    /// Persist the outcome and authoritative remote ID of one outbound message copy.
+    RecordCopyOutcome {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Canonical message ID.
+        message_id: String,
+        /// Destination binding ID.
+        binding_id: String,
+        /// Message version delivered.
+        version: u64,
+        /// Destination integration ID.
+        integration_id: IntegrationId,
+        /// Observed copy synchronization status.
+        status: CopySyncStatus,
+        /// Authoritative remote platform message ID (`None` for `Unknown` or legacy adapters).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_message_id: Option<String>,
+        /// Authoritative remote thread/topic ID, if applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_thread_id: Option<String>,
+    },
+}
+
+/// Immutable fact emitted by [`SupportCase::decide`] and replayed by [`SupportCase::evolve`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SupportEvent {
+    /// Case opened.
+    CaseOpened {
+        /// Owning organization ID.
+        org_id: OrganizationId,
+        /// Case ID.
+        case_id: String,
+        /// Client account ID.
+        client_account_id: String,
+        /// Subject line.
+        subject: String,
+    },
+    /// Participant added or updated.
+    ParticipantUpserted {
+        /// Upserted participant record.
+        participant: CaseParticipant,
+    },
+    /// Chat/thread binding attached.
+    BindingAttached {
+        /// Attached binding record.
+        binding: ChatBinding,
+    },
+    /// Operator assigned to the case.
+    OperatorAssigned {
+        /// Actor who performed the assignment.
+        actor_account_id: String,
+        /// Assigned operator account ID.
+        assignee_account_id: String,
+        /// Resulting case version.
+        case_version: u64,
+    },
+    /// Public reply or internal note committed to case history.
+    MessageRecorded {
+        /// Committed message entry.
+        message: CaseMessage,
+        /// Resulting case version.
+        case_version: u64,
+        /// Optional `(integration_id, remote_event_id)` recorded for replay detection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_event_key: Option<(IntegrationId, String)>,
+    },
+    /// Participant access revoked.
+    ParticipantRevoked {
+        /// Actor performing revocation.
+        actor_account_id: String,
+        /// Revoked account ID.
+        target_account_id: String,
+        /// Resulting case version.
+        case_version: u64,
+    },
+    /// Case closed.
+    CaseClosed {
+        /// Actor closing the case.
+        actor_account_id: String,
+        /// Resulting case version.
+        case_version: u64,
+    },
+    /// Per-binding copy outcome and optional authoritative remote message ID recorded.
+    CopyOutcomeRecorded {
+        /// Recorded copy entry.
+        copy: MessageCopy,
+        /// Destination channel.
+        channel: ChannelId,
+        /// Destination conversation ID.
+        conversation_id: String,
+    },
+}
+
+/// Typed domain refusal returned by [`SupportCase::decide`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[non_exhaustive]
+pub enum SupportRejection {
+    /// Command organization did not match the case's organization boundary.
+    #[error("cross-organization access denied: expected `{expected}`, got `{got}`")]
+    OrganizationMismatch {
+        /// Case organization ID.
+        expected: String,
+        /// Conflicting command organization ID.
+        got: String,
+    },
+    /// Command targeted a case before `OpenCase`.
+    #[error("support case is not initialized")]
+    NotInitialized,
+    /// `OpenCase` was submitted for an already-initialized case.
+    #[error("support case is already initialized")]
+    AlreadyInitialized,
+    /// Actor is not a participant on this case.
+    #[error("unknown case participant `{account_id}`")]
+    UnknownParticipant {
+        /// Account ID.
+        account_id: String,
+    },
+    /// Actor's access was previously revoked.
+    #[error("participant `{account_id}` access has been revoked")]
+    ParticipantRevoked {
+        /// Account ID.
+        account_id: String,
+    },
+    /// Case is closed and rejects new replies or notes.
+    #[error("support case is closed")]
+    CaseClosed,
+    /// Participant's role is not allowed to perform `action`.
+    #[error("participant `{account_id}` with role `{role:?}` is forbidden from `{action}`")]
+    ForbiddenRole {
+        /// Account ID.
+        account_id: String,
+        /// Participant role.
+        role: ParticipantRole,
+        /// Attempted action label.
+        action: String,
+    },
+    /// Case is already assigned to `current_assignee`.
+    #[error("support case is already assigned to `{current_assignee}`")]
+    AlreadyAssigned {
+        /// Existing operator assignee.
+        current_assignee: String,
+    },
+    /// Optimistic version check failed.
+    #[error("case version mismatch: expected {expected}, actual {actual}")]
+    VersionMismatch {
+        /// Expected version.
+        expected: u64,
+        /// Current case version.
+        actual: u64,
+    },
+    /// Assignment target is not an active operator on the case.
+    #[error("assignee `{account_id}` is not an active operator on this case")]
+    InvalidAssignee {
+        /// Invalid target account ID.
+        account_id: String,
+    },
+    /// Message text was empty or whitespace-only.
+    #[error("message text must not be empty")]
+    EmptyMessage,
+    /// Canonical message ID already exists in this case.
+    #[error("duplicate message_id `{message_id}`")]
+    DuplicateMessageId {
+        /// Conflicting message ID.
+        message_id: String,
+    },
+    /// Inbound remote message matches a previously recorded origin or outbound copy (echo).
+    #[error("echo ignored for remote message `{remote_message_id}`")]
+    EchoIgnored {
+        /// Remote platform message ID.
+        remote_message_id: String,
+    },
+    /// Inbound remote event ID was already applied (duplicate delivery or restart replay).
+    #[error("duplicate remote event `{remote_event_id}` on integration `{integration_id}`")]
+    DuplicateRemoteEvent {
+        /// Integration ID.
+        integration_id: String,
+        /// Remote event ID.
+        remote_event_id: String,
+    },
+    /// Referenced binding does not exist on this case.
+    #[error("unknown chat binding `{binding_id}`")]
+    UnknownBinding {
+        /// Missing binding ID.
+        binding_id: String,
+    },
+}
+
+impl Aggregate for SupportCase {
+    type Command = SupportCommand;
+    type Event = SupportEvent;
+    type Rejection = SupportRejection;
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive single-dispatch decision table across SupportCommand variants"
+    )]
+    fn decide(&self, command: &Self::Command) -> Result<Self::Event, Self::Rejection> {
+        match command {
+            SupportCommand::OpenCase {
+                org_id,
+                case_id,
+                client_account_id,
+                subject,
+            } => {
+                if self.is_initialized() {
+                    return Err(SupportRejection::AlreadyInitialized);
+                }
+                Ok(SupportEvent::CaseOpened {
+                    org_id: org_id.clone(),
+                    case_id: case_id.clone(),
+                    client_account_id: client_account_id.clone(),
+                    subject: subject.clone(),
+                })
+            }
+            SupportCommand::UpsertParticipant {
+                org_id,
+                participant,
+            } => {
+                self.require_org(org_id)?;
+                if &participant.org_id != org_id {
+                    return Err(SupportRejection::OrganizationMismatch {
+                        expected: org_id.to_string(),
+                        got: participant.org_id.to_string(),
+                    });
+                }
+                Ok(SupportEvent::ParticipantUpserted {
+                    participant: participant.clone(),
+                })
+            }
+            SupportCommand::AttachBinding { org_id, binding } => {
+                self.require_org(org_id)?;
+                if &binding.org_id != org_id {
+                    return Err(SupportRejection::OrganizationMismatch {
+                        expected: org_id.to_string(),
+                        got: binding.org_id.to_string(),
+                    });
+                }
+                Ok(SupportEvent::BindingAttached {
+                    binding: binding.clone(),
+                })
+            }
+            SupportCommand::Assign {
+                org_id,
+                actor_account_id,
+                assignee_account_id,
+                expected_version,
+            } => {
+                self.require_org(org_id)?;
+                let actor = self.require_active_participant(actor_account_id)?;
+                if !matches!(
+                    actor.role,
+                    ParticipantRole::Operator | ParticipantRole::System
+                ) {
+                    return Err(SupportRejection::ForbiddenRole {
+                        account_id: actor_account_id.clone(),
+                        role: actor.role,
+                        action: String::from("assign"),
+                    });
+                }
+                if self.status == CaseStatus::Closed {
+                    return Err(SupportRejection::CaseClosed);
+                }
+                if let Some(expected) = expected_version
+                    && *expected != self.version
+                {
+                    return Err(SupportRejection::VersionMismatch {
+                        expected: *expected,
+                        actual: self.version,
+                    });
+                }
+                if let Some(current) = &self.assignee_account_id {
+                    return Err(SupportRejection::AlreadyAssigned {
+                        current_assignee: current.clone(),
+                    });
+                }
+                let valid_assignee = self.participants.get(assignee_account_id).is_some_and(|p| {
+                    p.access == ParticipantAccess::Active && p.role == ParticipantRole::Operator
+                });
+                if !valid_assignee {
+                    return Err(SupportRejection::InvalidAssignee {
+                        account_id: assignee_account_id.clone(),
+                    });
+                }
+                Ok(SupportEvent::OperatorAssigned {
+                    actor_account_id: actor_account_id.clone(),
+                    assignee_account_id: assignee_account_id.clone(),
+                    case_version: self.version.saturating_add(1),
+                })
+            }
+            SupportCommand::PostPublicReply {
+                org_id,
+                actor_account_id,
+                message_id,
+                text,
+                in_reply_to,
+                reply_to_remote,
+                origin_binding_id,
+                origin_remote,
+                remote_event_id,
+            } => self.decide_message(
+                org_id,
+                actor_account_id,
+                message_id,
+                text,
+                BindingVisibility::ExternalClient,
+                in_reply_to.as_deref(),
+                reply_to_remote.as_ref(),
+                origin_binding_id.as_deref(),
+                origin_remote.as_ref(),
+                remote_event_id.as_deref(),
+            ),
+            SupportCommand::PostInternalNote {
+                org_id,
+                actor_account_id,
+                message_id,
+                text,
+                in_reply_to,
+                reply_to_remote,
+                origin_binding_id,
+                origin_remote,
+                remote_event_id,
+            } => self.decide_message(
+                org_id,
+                actor_account_id,
+                message_id,
+                text,
+                BindingVisibility::InternalStaff,
+                in_reply_to.as_deref(),
+                reply_to_remote.as_ref(),
+                origin_binding_id.as_deref(),
+                origin_remote.as_ref(),
+                remote_event_id.as_deref(),
+            ),
+            SupportCommand::RevokeParticipant {
+                org_id,
+                actor_account_id,
+                target_account_id,
+            } => {
+                self.require_org(org_id)?;
+                let actor = self.require_active_participant(actor_account_id)?;
+                if !matches!(
+                    actor.role,
+                    ParticipantRole::Operator | ParticipantRole::System
+                ) {
+                    return Err(SupportRejection::ForbiddenRole {
+                        account_id: actor_account_id.clone(),
+                        role: actor.role,
+                        action: String::from("revoke_participant"),
+                    });
+                }
+                if !self.participants.contains_key(target_account_id) {
+                    return Err(SupportRejection::UnknownParticipant {
+                        account_id: target_account_id.clone(),
+                    });
+                }
+                Ok(SupportEvent::ParticipantRevoked {
+                    actor_account_id: actor_account_id.clone(),
+                    target_account_id: target_account_id.clone(),
+                    case_version: self.version.saturating_add(1),
+                })
+            }
+            SupportCommand::CloseCase {
+                org_id,
+                actor_account_id,
+            } => {
+                self.require_org(org_id)?;
+                let actor = self.require_active_participant(actor_account_id)?;
+                if !matches!(
+                    actor.role,
+                    ParticipantRole::Operator | ParticipantRole::System
+                ) {
+                    return Err(SupportRejection::ForbiddenRole {
+                        account_id: actor_account_id.clone(),
+                        role: actor.role,
+                        action: String::from("close_case"),
+                    });
+                }
+                if self.status == CaseStatus::Closed {
+                    return Err(SupportRejection::CaseClosed);
+                }
+                Ok(SupportEvent::CaseClosed {
+                    actor_account_id: actor_account_id.clone(),
+                    case_version: self.version.saturating_add(1),
+                })
+            }
+            SupportCommand::RecordCopyOutcome {
+                org_id,
+                message_id,
+                binding_id,
+                version,
+                integration_id,
+                status,
+                remote_message_id,
+                remote_thread_id,
+            } => {
+                self.require_org(org_id)?;
+                let Some(binding) = self.bindings.get(binding_id) else {
+                    return Err(SupportRejection::UnknownBinding {
+                        binding_id: binding_id.clone(),
+                    });
+                };
+                Ok(SupportEvent::CopyOutcomeRecorded {
+                    copy: MessageCopy {
+                        message_id: message_id.clone(),
+                        version: *version,
+                        org_id: org_id.clone(),
+                        case_id: self.case_id.clone(),
+                        binding_id: binding_id.clone(),
+                        integration_id: integration_id.clone(),
+                        remote_message_id: remote_message_id.clone(),
+                        remote_thread_id: remote_thread_id.clone(),
+                        status: *status,
+                    },
+                    channel: binding.channel.clone(),
+                    conversation_id: binding.thread.conversation_id.clone(),
+                })
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive deterministic replay fold across SupportEvent variants"
+    )]
+    fn evolve(&self, event: &Self::Event) -> Self {
+        let mut next = self.clone();
+        match event {
+            SupportEvent::CaseOpened {
+                org_id,
+                case_id,
+                client_account_id,
+                subject,
+            } => {
+                next.org_id = Some(org_id.clone());
+                next.case_id.clone_from(case_id);
+                next.client_account_id.clone_from(client_account_id);
+                next.subject.clone_from(subject);
+                next.status = CaseStatus::Open;
+                next.version = 1;
+                next.participants.insert(
+                    client_account_id.clone(),
+                    CaseParticipant {
+                        org_id: org_id.clone(),
+                        case_id: case_id.clone(),
+                        account_id: client_account_id.clone(),
+                        role: ParticipantRole::Client,
+                        access: ParticipantAccess::Active,
+                    },
+                );
+            }
+            SupportEvent::ParticipantUpserted { participant } => {
+                next.version = next.version.saturating_add(1);
+                if participant.access == ParticipantAccess::Active {
+                    next.revoked_at_version.remove(&participant.account_id);
+                }
+                next.participants
+                    .insert(participant.account_id.clone(), participant.clone());
+            }
+            SupportEvent::BindingAttached { binding } => {
+                next.version = next.version.saturating_add(1);
+                next.bindings
+                    .insert(binding.binding_id.clone(), binding.clone());
+            }
+            SupportEvent::OperatorAssigned {
+                assignee_account_id,
+                case_version,
+                ..
+            } => {
+                next.assignee_account_id = Some(assignee_account_id.clone());
+                next.version = *case_version;
+            }
+            SupportEvent::MessageRecorded {
+                message,
+                case_version,
+                remote_event_key,
+            } => {
+                next.version = *case_version;
+                if let Some(ev_key) = remote_event_key {
+                    next.seen_remote_events.insert(ev_key.clone());
+                }
+                if let Some(origin) = &message.origin_remote {
+                    let binding_id = message
+                        .origin_binding_id
+                        .clone()
+                        .unwrap_or_else(|| format!("origin:{}", origin.conversation_id));
+                    next.remote_index.insert(
+                        RemoteLookupKey::from_ref(origin),
+                        RemoteCopyLink {
+                            message_id: message.message_id.clone(),
+                            binding_id: binding_id.clone(),
+                            version: message.version,
+                            is_outbound_copy: false,
+                        },
+                    );
+                    if let Some(org_id) = &next.org_id {
+                        next.copies.insert(
+                            (message.message_id.clone(), binding_id.clone()),
+                            MessageCopy {
+                                message_id: message.message_id.clone(),
+                                version: message.version,
+                                org_id: org_id.clone(),
+                                case_id: next.case_id.clone(),
+                                binding_id,
+                                integration_id: origin.integration_id.clone(),
+                                remote_message_id: Some(origin.remote_message_id.clone()),
+                                remote_thread_id: origin.thread_id.clone(),
+                                status: CopySyncStatus::Delivered,
+                            },
+                        );
+                    }
+                }
+                for binding in next
+                    .eligible_bindings_for(message.visibility, message.origin_binding_id.as_deref())
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    if let Some(org_id) = &next.org_id {
+                        next.copies.insert(
+                            (message.message_id.clone(), binding.binding_id.clone()),
+                            MessageCopy {
+                                message_id: message.message_id.clone(),
+                                version: message.version,
+                                org_id: org_id.clone(),
+                                case_id: next.case_id.clone(),
+                                binding_id: binding.binding_id,
+                                integration_id: binding.integration_id,
+                                remote_message_id: None,
+                                remote_thread_id: binding.thread.thread_id,
+                                status: CopySyncStatus::Queued,
+                            },
+                        );
+                    }
+                }
+                next.messages.push(message.clone());
+            }
+            SupportEvent::ParticipantRevoked {
+                target_account_id,
+                case_version,
+                ..
+            } => {
+                next.version = *case_version;
+                if let Some(part) = next.participants.get_mut(target_account_id) {
+                    part.access = ParticipantAccess::Revoked;
+                }
+                next.revoked_at_version
+                    .entry(target_account_id.clone())
+                    .or_insert(*case_version);
+            }
+            SupportEvent::CaseClosed { case_version, .. } => {
+                next.version = *case_version;
+                next.status = CaseStatus::Closed;
+            }
+            SupportEvent::CopyOutcomeRecorded {
+                copy,
+                channel,
+                conversation_id,
+            } => {
+                next.version = next.version.saturating_add(1);
+                if let Some(remote_id) = &copy.remote_message_id {
+                    next.remote_index.insert(
+                        RemoteLookupKey {
+                            integration_id: copy.integration_id.clone(),
+                            channel: channel.clone(),
+                            conversation_id: conversation_id.clone(),
+                            remote_message_id: remote_id.clone(),
+                        },
+                        RemoteCopyLink {
+                            message_id: copy.message_id.clone(),
+                            binding_id: copy.binding_id.clone(),
+                            version: copy.version,
+                            is_outbound_copy: true,
+                        },
+                    );
+                }
+                next.copies.insert(
+                    (copy.message_id.clone(), copy.binding_id.clone()),
+                    copy.clone(),
+                );
+            }
+        }
+        next
+    }
+}
+
+/// Outbound delivery job persisted atomically in [`DurableHost`](relega_storage::DurableHost)
+/// outbox alongside the committed [`SupportCase`] state and version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryJob {
+    /// Owning organization boundary.
+    pub org_id: OrganizationId,
+    /// Owning case ID.
+    pub case_id: String,
+    /// Case version at which this job was emitted.
+    pub case_version: u64,
+    /// Canonical message ID.
+    pub message_id: String,
+    /// Message content version.
+    pub message_version: u64,
+    /// Audience visibility of the message.
+    pub visibility: BindingVisibility,
+    /// Authoring participant account ID.
+    pub author_account_id: String,
+    /// Message body text.
+    pub text: String,
+    /// Canonical parent message ID if this message is a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to_message_id: Option<String>,
+    /// Target platform's remote message ID to reply to, resolved from `remote_index`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_remote_message_id: Option<String>,
+    /// Destination binding ID.
+    pub binding_id: String,
+    /// Destination integration ID.
+    pub integration_id: IntegrationId,
+    /// Destination platform channel.
+    pub channel: ChannelId,
+    /// Destination platform chat/channel ID.
+    pub conversation_id: String,
+    /// Optional destination thread/topic/`thread_ts` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Optional participant account owning this binding (re-checked before delivery/retry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_account_id: Option<String>,
+}
+
+/// Portable support-delivery metadata attached to [`ChannelOptions`] extensions so adapters
+/// and mock sinks can inspect canonical case/message/reply coordinates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupportDeliveryMeta {
+    /// Case identifier.
+    pub case_id: String,
+    /// Canonical message identifier.
+    pub message_id: String,
+    /// Destination binding identifier.
+    pub binding_id: String,
+    /// Author account identifier.
+    pub author_account_id: String,
+    /// Target platform remote message ID to reply to, if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_remote_message_id: Option<String>,
+    /// Destination thread ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+impl ChannelOptionExt for SupportDeliveryMeta {
+    fn channel_id() -> ChannelId {
+        ChannelId::from_static("support_meta")
+    }
+}
+
+/// Outcome of submitting one [`SupportCommand`] to [`SupportCaseHost`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SupportSubmitOutcome {
+    /// Command committed atomically together with `queued_jobs` outbox jobs (zero network I/O).
+    Committed {
+        /// Durable inbox sequence number.
+        seq: u64,
+        /// Resulting case version.
+        case_version: u64,
+        /// Committed domain fact.
+        event: Box<SupportEvent>,
+        /// Number of recipient delivery jobs committed in the same transaction.
+        queued_jobs: usize,
+        /// True when satisfied from an existing durable receipt without adding new jobs.
+        duplicate: bool,
+    },
+    /// Domain aggregate refused the command; zero state changes and zero outbox jobs emitted.
+    Rejected {
+        /// Typed refusal.
+        rejection: SupportRejection,
+        /// True when satisfied from a cached durable refusal receipt.
+        duplicate: bool,
+    },
+}
+
+/// Errors returned by [`SupportCaseHost`] and [`SupportDeliveryWorker`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SupportHostError {
+    /// Underlying durable host error (conflict, stale owner, inbox full, storage I/O).
+    #[error("support durable host error: {0}")]
+    Durable(#[from] DurableError),
+    /// Serialization or deserialization failure.
+    #[error("support codec error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Simulated fault hook aborted before transaction commit (used for crash-atomicity tests).
+    #[error("simulated crash before commit")]
+    SimulatedCrashBeforeCommit,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedCommitReply {
+    case_version: u64,
+    event: SupportEvent,
+    queued_jobs: usize,
+}
+
+/// Transactional host persisting [`SupportCase`] history, version, facts, and eligible
+/// [`DeliveryJob`] outbox entries atomically in one [`DynDurableHost`] decision without
+/// executing any network send.
+#[derive(Clone)]
+pub struct SupportCaseHost {
+    host: DynDurableHost,
+    owner_id: String,
+    owner_epoch: u64,
+    receipt_ttl: Option<Duration>,
+    locks: Arc<KeyMutex>,
+}
+
+impl SupportCaseHost {
+    /// Create a transactional support case host over `host` under fenced `(owner_id, owner_epoch)`.
+    #[must_use]
+    pub fn new(host: DynDurableHost, owner_id: impl Into<String>, owner_epoch: u64) -> Self {
+        Self {
+            host,
+            owner_id: owner_id.into(),
+            owner_epoch: owner_epoch.max(1),
+            receipt_ttl: Some(Duration::from_hours(24)),
+            locks: Arc::new(KeyMutex::new()),
+        }
+    }
+
+    /// Borrow the underlying [`DynDurableHost`].
+    #[must_use]
+    pub const fn durable_host(&self) -> &DynDurableHost {
+        &self.host
+    }
+
+    /// Active owner identifier used for fencing claims.
+    #[must_use]
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    /// Active owner fencing epoch.
+    #[must_use]
+    pub const fn owner_epoch(&self) -> u64 {
+        self.owner_epoch
+    }
+
+    /// Load the latest committed [`SupportCase`] state for `case_key`, or an uninitialized default.
+    pub async fn load_case(&self, case_key: &OmniKey) -> Result<SupportCase, SupportHostError> {
+        let addr = case_key.storage_key();
+        let Some(actor) = self.host.actor(&addr).await? else {
+            return Ok(SupportCase::default());
+        };
+        if actor.snapshot.is_empty() {
+            return Ok(SupportCase::default());
+        }
+        Ok(serde_json::from_slice(&actor.snapshot)?)
+    }
+
+    /// Inspect all persisted outbox records for `case_key` in permanent `(seq, index)` order.
+    pub async fn outbox_records(
+        &self,
+        case_key: &OmniKey,
+    ) -> Result<Vec<OutboxRecord>, SupportHostError> {
+        Ok(self.host.outbox_for(&case_key.storage_key()).await?)
+    }
+
+    /// Decode all persisted [`DeliveryJob`]s currently in the outbox for `case_key`.
+    pub async fn outbox_jobs(
+        &self,
+        case_key: &OmniKey,
+    ) -> Result<Vec<(OutboxRecord, DeliveryJob)>, SupportHostError> {
+        let records = self.outbox_records(case_key).await?;
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            let job: DeliveryJob = serde_json::from_slice(&rec.payload)?;
+            out.push((rec, job));
+        }
+        Ok(out)
+    }
+
+    /// Submit one idempotent [`SupportCommand`] for `case_key`, committing state, version,
+    /// facts, and all eligible recipient [`DeliveryJob`]s atomically with zero network sends.
+    pub async fn submit(
+        &self,
+        case_key: &OmniKey,
+        command_id: &str,
+        command: SupportCommand,
+    ) -> Result<SupportSubmitOutcome, SupportHostError> {
+        self.submit_with_before_commit_hook(case_key, command_id, command, || true)
+            .await
+    }
+
+    /// Same as [`Self::submit`], invoking `before_commit` right before `complete_turn`.
+    /// Returning `false` aborts prior to commit to verify all-or-none crash atomicity.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "atomic Tx1 admission, FIFO inbox drain, and Tx2 commit loop"
+    )]
+    pub async fn submit_with_before_commit_hook<F>(
+        &self,
+        case_key: &OmniKey,
+        command_id: &str,
+        command: SupportCommand,
+        before_commit: F,
+    ) -> Result<SupportSubmitOutcome, SupportHostError>
+    where
+        F: FnOnce() -> bool + Send,
+    {
+        let addr = case_key.storage_key();
+        let receipt_key = format!("support:{addr}:{command_id}");
+        let payload = serde_json::to_vec(&command)?;
+
+        let my_seq = match self
+            .host
+            .admit(&AdmitRequest {
+                address: addr.clone(),
+                receipt_key: receipt_key.clone(),
+                codec: String::from(SUPPORT_CMD_CODEC),
+                payload,
+                policy: DeliveryPolicy::AtLeastOnce,
+                source_id: None,
+                source_stream: None,
+                inbox_capacity: SUPPORT_INBOX_CAPACITY,
+            })
+            .await?
+        {
+            AdmitOutcome::Accepted { seq, .. } => seq,
+            AdmitOutcome::Duplicate {
+                seq,
+                status,
+                cached_outcome,
+            } => match status {
+                AckStatus::Committed { .. } => {
+                    let cached: CachedCommitReply =
+                        serde_json::from_slice(cached_outcome.as_deref().unwrap_or_default())?;
+                    return Ok(SupportSubmitOutcome::Committed {
+                        seq,
+                        case_version: cached.case_version,
+                        event: Box::new(cached.event),
+                        queued_jobs: cached.queued_jobs,
+                        duplicate: true,
+                    });
+                }
+                AckStatus::Rejected { .. } => {
+                    let rejection: SupportRejection =
+                        serde_json::from_slice(cached_outcome.as_deref().unwrap_or_default())?;
+                    return Ok(SupportSubmitOutcome::Rejected {
+                        rejection,
+                        duplicate: true,
+                    });
+                }
+                AckStatus::Accepted { .. } | AckStatus::Delivered | AckStatus::Unknown => seq,
+            },
+        };
+
+        let _lane = self.locks.lock(addr.clone()).await;
+        let mut hook = Some(before_commit);
+
+        loop {
+            if let Some(rec) = self.host.receipt(&receipt_key).await? {
+                match rec.status {
+                    AckStatus::Committed { .. } => {
+                        let cached: CachedCommitReply = serde_json::from_slice(
+                            rec.cached_outcome.as_deref().unwrap_or_default(),
+                        )?;
+                        return Ok(SupportSubmitOutcome::Committed {
+                            seq: rec.seq,
+                            case_version: cached.case_version,
+                            event: Box::new(cached.event),
+                            queued_jobs: cached.queued_jobs,
+                            duplicate: rec.seq != my_seq,
+                        });
+                    }
+                    AckStatus::Rejected { .. } => {
+                        let rejection: SupportRejection = serde_json::from_slice(
+                            rec.cached_outcome.as_deref().unwrap_or_default(),
+                        )?;
+                        return Ok(SupportSubmitOutcome::Rejected {
+                            rejection,
+                            duplicate: rec.seq != my_seq,
+                        });
+                    }
+                    AckStatus::Accepted { .. } | AckStatus::Delivered | AckStatus::Unknown => {}
+                }
+            }
+
+            let Some(head) = self.host.peek_head(&addr).await? else {
+                return Err(DurableError::SequenceMismatch.into());
+            };
+            let actor = match self.host.actor(&addr).await? {
+                Some(existing)
+                    if existing.owner_id == self.owner_id
+                        && existing.owner_epoch >= self.owner_epoch =>
+                {
+                    existing
+                }
+                Some(existing) => {
+                    let next_epoch = existing.owner_epoch.max(self.owner_epoch).saturating_add(1);
+                    self.host
+                        .claim_owner(&addr, &self.owner_id, next_epoch)
+                        .await?
+                }
+                None => {
+                    self.host
+                        .claim_owner(&addr, &self.owner_id, self.owner_epoch)
+                        .await?
+                }
+            };
+            let state: SupportCase = if actor.snapshot.is_empty() {
+                SupportCase::default()
+            } else {
+                serde_json::from_slice(&actor.snapshot)?
+            };
+            let head_cmd: SupportCommand = serde_json::from_slice(&head.payload)?;
+
+            if head.seq == my_seq
+                && let Some(check) = hook.take()
+                && !check()
+            {
+                return Err(SupportHostError::SimulatedCrashBeforeCommit);
+            }
+
+            match state.decide(&head_cmd) {
+                Ok(event) => {
+                    let next_state = state.evolve(&event);
+                    let jobs = match &event {
+                        SupportEvent::MessageRecorded { message, .. } => {
+                            next_state.build_delivery_jobs_for(message)
+                        }
+                        SupportEvent::CaseOpened { .. }
+                        | SupportEvent::ParticipantUpserted { .. }
+                        | SupportEvent::BindingAttached { .. }
+                        | SupportEvent::OperatorAssigned { .. }
+                        | SupportEvent::ParticipantRevoked { .. }
+                        | SupportEvent::CaseClosed { .. }
+                        | SupportEvent::CopyOutcomeRecorded { .. } => Vec::new(),
+                    };
+                    let mut effects = Vec::with_capacity(jobs.len());
+                    for job in &jobs {
+                        effects.push(OutboxSpec {
+                            target: format!("binding:{}", job.binding_id),
+                            payload: serde_json::to_vec(job)?,
+                            idempotent: false,
+                        });
+                    }
+                    let cached_reply = CachedCommitReply {
+                        case_version: next_state.version,
+                        event: event.clone(),
+                        queued_jobs: effects.len(),
+                    };
+                    let fact = FactSpec {
+                        stream_id: format!("support-stream:{addr}"),
+                        schema_version: SUPPORT_SCHEMA_VERSION,
+                        payload: serde_json::to_vec(&event)?,
+                    };
+                    let _ = self
+                        .host
+                        .complete_turn(TurnCommit {
+                            address: addr.clone(),
+                            expected_seq: head.seq,
+                            expected_revision: actor.revision,
+                            owner_id: actor.owner_id,
+                            owner_epoch: actor.owner_epoch,
+                            kind: TurnCommitKind::Commit {
+                                schema_version: SUPPORT_SCHEMA_VERSION,
+                                next_snapshot: serde_json::to_vec(&next_state)?,
+                                cached_reply: Some(serde_json::to_vec(&cached_reply)?),
+                                operation_key: None,
+                                facts: vec![fact],
+                                effects,
+                            },
+                            receipt_ttl: self.receipt_ttl,
+                        })
+                        .await?;
+                    if head.seq == my_seq {
+                        return Ok(SupportSubmitOutcome::Committed {
+                            seq: head.seq,
+                            case_version: next_state.version,
+                            event: Box::new(event),
+                            queued_jobs: cached_reply.queued_jobs,
+                            duplicate: false,
+                        });
+                    }
+                }
+                Err(rejection) => {
+                    let _ = self
+                        .host
+                        .complete_turn(TurnCommit {
+                            address: addr.clone(),
+                            expected_seq: head.seq,
+                            expected_revision: actor.revision,
+                            owner_id: actor.owner_id,
+                            owner_epoch: actor.owner_epoch,
+                            kind: TurnCommitKind::Reject {
+                                cached_rejection: serde_json::to_vec(&rejection)?,
+                            },
+                            receipt_ttl: self.receipt_ttl,
+                        })
+                        .await?;
+                    if head.seq == my_seq {
+                        return Ok(SupportSubmitOutcome::Rejected {
+                            rejection,
+                            duplicate: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of one outbox delivery step in [`SupportDeliveryWorker`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeliveryStepOutcome {
+    /// No pending delivery jobs remain for this case.
+    Idle,
+    /// Delivery succeeded and both the outbox record and `SupportCase` copy ledger were updated.
+    Delivered {
+        /// Permanent effect ID.
+        effect_id: DurableEffectId,
+        /// Executed job.
+        job: DeliveryJob,
+        /// Authoritative remote platform message ID, if reported by the sink.
+        remote_message_id: Option<String>,
+        /// Authoritative remote thread/topic ID, if reported by the sink.
+        remote_thread_id: Option<String>,
+    },
+    /// Delivery was suppressed before send because binding or participant access was revoked.
+    SuppressedAccessRevoked {
+        /// Permanent effect ID.
+        effect_id: DurableEffectId,
+        /// Suppressed job.
+        job: DeliveryJob,
+    },
+    /// No sink was registered for this binding/channel; never falsely marked delivered.
+    NoSender {
+        /// Permanent effect ID.
+        effect_id: DurableEffectId,
+        /// Unsent job.
+        job: DeliveryJob,
+    },
+    /// Non-ambiguous delivery failure recorded as retryable or permanently failed.
+    Failed {
+        /// Permanent effect ID.
+        effect_id: DurableEffectId,
+        /// Failed job.
+        job: DeliveryJob,
+        /// Resulting outbox status (`Pending` with backoff or `Failed`).
+        status: EffectStatus,
+        /// Error detail.
+        error: String,
+    },
+    /// Delivery outcome is `Unknown` (transport ambiguity or prior worker crash between send
+    /// and remote-ID persistence); blocks dependent deliveries until reconciled.
+    BlockedByUnknown {
+        /// Blocking effect ID.
+        effect_id: DurableEffectId,
+        /// Blocked job, if decoded.
+        job: Option<DeliveryJob>,
+    },
+    /// Simulated crash occurred after the external platform accepted the send and BEFORE
+    /// recording the remote ID or acknowledging the outbox claim.
+    SimulatedCrashAfterSend {
+        /// Effect left in `Claimed` state on disk.
+        effect_id: DurableEffectId,
+        /// Delivered job whose remote ID was not yet persisted.
+        job: DeliveryJob,
+        /// Observed sink response before the simulated crash.
+        unsaved_status: PushDeliveryStatus,
+    },
+}
+
+/// Operator reconciliation decision for a blocked `Unknown` delivery effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconcileDeliveryAction {
+    /// External receiver confirmed delivery with optional authoritative remote IDs.
+    ConfirmDelivered {
+        /// Confirmed remote platform message ID.
+        remote_message_id: Option<String>,
+        /// Confirmed remote thread/topic ID.
+        remote_thread_id: Option<String>,
+    },
+    /// Receiver confirmed absence; reset effect back to `Pending` for resend.
+    RequeuePending,
+    /// Mark permanently failed without resending.
+    MarkFailed,
+}
+
+type IntegrationSinkMap = Arc<RwLock<BTreeMap<(IntegrationId, ChannelId), Arc<dyn OmniPushSink>>>>;
+type ChannelSinkMap = Arc<RwLock<BTreeMap<ChannelId, Arc<dyn OmniPushSink>>>>;
+
+/// Outbox delivery worker decoupled from [`SupportCaseHost::submit`], executing durable
+/// `claim_next_effect` claims so direct calls and background workers never double-send.
+#[derive(Clone)]
+pub struct SupportDeliveryWorker {
+    case_host: SupportCaseHost,
+    integration_sinks: IntegrationSinkMap,
+    channel_sinks: ChannelSinkMap,
+    retry_backoff: Duration,
+    max_attempts: u32,
+    claim_locks: Arc<KeyMutex>,
+}
+
+impl SupportDeliveryWorker {
+    /// Create a delivery worker attached to `case_host`.
+    #[must_use]
+    pub fn new(case_host: SupportCaseHost) -> Self {
+        Self {
+            case_host,
+            integration_sinks: Arc::new(RwLock::new(BTreeMap::new())),
+            channel_sinks: Arc::new(RwLock::new(BTreeMap::new())),
+            retry_backoff: Duration::from_millis(50),
+            max_attempts: 3,
+            claim_locks: Arc::new(KeyMutex::new()),
+        }
+    }
+
+    /// Override retry backoff and attempt limit for retryable failures.
+    #[must_use]
+    pub const fn with_retry_policy(mut self, retry_backoff: Duration, max_attempts: u32) -> Self {
+        self.retry_backoff = retry_backoff;
+        self.max_attempts = max_attempts;
+        self
+    }
+
+    /// Register a sink bound to a specific `(integration_id, channel)`.
+    pub fn register_integration_sink(
+        &self,
+        integration_id: IntegrationId,
+        channel: ChannelId,
+        sink: Arc<dyn OmniPushSink>,
+    ) {
+        self.integration_sinks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((integration_id, channel), sink);
+    }
+
+    /// Register a fallback sink for any integration on `channel`.
+    pub fn register_channel_sink(&self, channel: ChannelId, sink: Arc<dyn OmniPushSink>) {
+        self.channel_sinks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(channel, sink);
+    }
+
+    fn resolve_sink(
+        &self,
+        integration_id: &IntegrationId,
+        channel: &ChannelId,
+    ) -> Option<Arc<dyn OmniPushSink>> {
+        if let Some(sink) = self
+            .integration_sinks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(integration_id.clone(), channel.clone()))
+            .cloned()
+        {
+            return Some(sink);
+        }
+        self.channel_sinks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(channel)
+            .cloned()
+    }
+
+    /// Claim and deliver at most one pending outbox job for `case_key`.
+    ///
+    /// Safe to invoke concurrently from both direct callers and a background worker loop:
+    /// every attempt acquires a fenced durable claim before invoking the platform sink.
+    pub async fn deliver_next(
+        &self,
+        case_key: &OmniKey,
+    ) -> Result<DeliveryStepOutcome, SupportHostError> {
+        self.deliver_next_with_after_send_hook(case_key, |_, _| true)
+            .await
+    }
+
+    /// Drain all currently claimable delivery jobs for `case_key` until `Idle` or blocked.
+    pub async fn drain_case(
+        &self,
+        case_key: &OmniKey,
+    ) -> Result<Vec<DeliveryStepOutcome>, SupportHostError> {
+        let mut outcomes = Vec::new();
+        loop {
+            let step = self.deliver_next(case_key).await?;
+            let done = matches!(
+                step,
+                DeliveryStepOutcome::Idle
+                    | DeliveryStepOutcome::BlockedByUnknown { .. }
+                    | DeliveryStepOutcome::SimulatedCrashAfterSend { .. }
+                    | DeliveryStepOutcome::NoSender { .. }
+            );
+            if !matches!(step, DeliveryStepOutcome::Idle) {
+                outcomes.push(step);
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Same as [`Self::deliver_next`], invoking `after_send_before_record` right after the
+    /// network sink returns and before persisting the remote ID / outbox acknowledgment.
+    /// Returning `false` simulates a crash between network send and durable ID write.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fenced durable effect claim, access re-check, sink dispatch, and copy ledger commit"
+    )]
+    pub async fn deliver_next_with_after_send_hook<F>(
+        &self,
+        case_key: &OmniKey,
+        after_send_before_record: F,
+    ) -> Result<DeliveryStepOutcome, SupportHostError>
+    where
+        F: FnOnce(&DeliveryJob, &PushDeliveryStatus) -> bool + Send,
+    {
+        let addr = case_key.storage_key();
+        let _claim_guard = self.claim_locks.lock(addr.clone()).await;
+        let durable = self.case_host.durable_host();
+
+        let Some(actor) = durable.actor(&addr).await? else {
+            return Ok(DeliveryStepOutcome::Idle);
+        };
+        let (owner_id, owner_epoch) = if actor.owner_id == self.case_host.owner_id()
+            && actor.owner_epoch >= self.case_host.owner_epoch()
+        {
+            (actor.owner_id, actor.owner_epoch)
+        } else {
+            let next_epoch = actor
+                .owner_epoch
+                .max(self.case_host.owner_epoch())
+                .saturating_add(1);
+            let claimed = durable
+                .claim_owner(&addr, self.case_host.owner_id(), next_epoch)
+                .await?;
+            (claimed.owner_id, claimed.owner_epoch)
+        };
+
+        let record = match durable
+            .claim_next_effect(&addr, &owner_id, owner_epoch)
+            .await
+        {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return Ok(DeliveryStepOutcome::Idle),
+            Err(DurableError::BlockedByUnknown(effect_id)) => {
+                let job = self.find_job_for_effect(case_key, &effect_id).await?;
+                if let Some(j) = &job {
+                    self.record_copy_outcome(
+                        case_key,
+                        j,
+                        CopySyncStatus::Unknown,
+                        None,
+                        None,
+                        "unknown",
+                    )
+                    .await?;
+                }
+                return Ok(DeliveryStepOutcome::BlockedByUnknown { effect_id, job });
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let mut job: DeliveryJob = serde_json::from_slice(&record.payload)?;
+        let current_case = self.case_host.load_case(case_key).await?;
+
+        if !current_case.check_binding_delivery_allowed(&job.binding_id, job.visibility) {
+            let _ = durable
+                .mark_effect_retry_or_fail(
+                    &record.id,
+                    &owner_id,
+                    owner_epoch,
+                    "access_revoked",
+                    None,
+                    1,
+                )
+                .await?;
+            self.record_copy_outcome(
+                case_key,
+                &job,
+                CopySyncStatus::Failed,
+                None,
+                None,
+                "revoked",
+            )
+            .await?;
+            return Ok(DeliveryStepOutcome::SuppressedAccessRevoked {
+                effect_id: record.id,
+                job,
+            });
+        }
+
+        if job.reply_to_remote_message_id.is_none()
+            && let Some(parent_id) = job.in_reply_to_message_id.as_deref()
+        {
+            job.reply_to_remote_message_id = current_case
+                .remote_id_for_binding(parent_id, &job.binding_id)
+                .map(str::to_owned);
+        }
+
+        let Some(sink) = self.resolve_sink(&job.integration_id, &job.channel) else {
+            let _ = durable
+                .mark_effect_retry_or_fail(
+                    &record.id,
+                    &owner_id,
+                    owner_epoch,
+                    "no_sender",
+                    Some(self.retry_backoff),
+                    self.max_attempts,
+                )
+                .await?;
+            return Ok(DeliveryStepOutcome::NoSender {
+                effect_id: record.id,
+                job,
+            });
+        };
+
+        let (peer, reply) = build_outbound_delivery(&job);
+        let status = sink.deliver_push_receipt(&peer, &[reply]).await;
+
+        if !after_send_before_record(&job, &status) {
+            return Ok(DeliveryStepOutcome::SimulatedCrashAfterSend {
+                effect_id: record.id,
+                job,
+                unsaved_status: status,
+            });
+        }
+
+        match status {
+            PushDeliveryStatus::Delivered {
+                remote_message_id,
+                remote_thread_id,
+            } => {
+                durable
+                    .mark_effect_delivered(&record.id, &owner_id, owner_epoch)
+                    .await?;
+                self.record_copy_outcome(
+                    case_key,
+                    &job,
+                    CopySyncStatus::Delivered,
+                    remote_message_id.clone(),
+                    remote_thread_id.clone(),
+                    "delivered",
+                )
+                .await?;
+                Ok(DeliveryStepOutcome::Delivered {
+                    effect_id: record.id,
+                    job,
+                    remote_message_id,
+                    remote_thread_id,
+                })
+            }
+            PushDeliveryStatus::Unknown { reason } => {
+                durable
+                    .mark_effect_unknown(&record.id, &owner_id, owner_epoch, &reason)
+                    .await?;
+                self.record_copy_outcome(
+                    case_key,
+                    &job,
+                    CopySyncStatus::Unknown,
+                    None,
+                    None,
+                    "unknown",
+                )
+                .await?;
+                Ok(DeliveryStepOutcome::BlockedByUnknown {
+                    effect_id: record.id,
+                    job: Some(job),
+                })
+            }
+            PushDeliveryStatus::Failed { error, retryable } => {
+                let retry_after = retryable.then_some(self.retry_backoff);
+                let next_status = durable
+                    .mark_effect_retry_or_fail(
+                        &record.id,
+                        &owner_id,
+                        owner_epoch,
+                        &error,
+                        retry_after,
+                        if retryable { self.max_attempts } else { 1 },
+                    )
+                    .await?;
+                if next_status == EffectStatus::Failed {
+                    self.record_copy_outcome(
+                        case_key,
+                        &job,
+                        CopySyncStatus::Failed,
+                        None,
+                        None,
+                        "failed",
+                    )
+                    .await?;
+                }
+                Ok(DeliveryStepOutcome::Failed {
+                    effect_id: record.id,
+                    job,
+                    status: next_status,
+                    error,
+                })
+            }
+            PushDeliveryStatus::NoSender => {
+                let _ = durable
+                    .mark_effect_retry_or_fail(
+                        &record.id,
+                        &owner_id,
+                        owner_epoch,
+                        "no_sender",
+                        Some(self.retry_backoff),
+                        self.max_attempts,
+                    )
+                    .await?;
+                Ok(DeliveryStepOutcome::NoSender {
+                    effect_id: record.id,
+                    job,
+                })
+            }
+            PushDeliveryStatus::Queued { .. } => {
+                let _ = durable
+                    .mark_effect_retry_or_fail(
+                        &record.id,
+                        &owner_id,
+                        owner_epoch,
+                        "queued_not_delivered",
+                        Some(self.retry_backoff),
+                        self.max_attempts,
+                    )
+                    .await?;
+                Ok(DeliveryStepOutcome::Failed {
+                    effect_id: record.id,
+                    job,
+                    status: EffectStatus::Pending,
+                    error: String::from("sink reported queued rather than delivered"),
+                })
+            }
+        }
+    }
+
+    /// Reconcile a blocked `Unknown` outbox effect and synchronize the [`SupportCase`] copy ledger.
+    pub async fn reconcile_delivery(
+        &self,
+        case_key: &OmniKey,
+        effect_id: &DurableEffectId,
+        action: ReconcileDeliveryAction,
+        authorized: bool,
+    ) -> Result<EffectStatus, SupportHostError> {
+        let durable = self.case_host.durable_host();
+        let durable_action = match &action {
+            ReconcileDeliveryAction::ConfirmDelivered { .. } => ReconcileAction::ConfirmDelivered,
+            ReconcileDeliveryAction::RequeuePending => ReconcileAction::RequeuePending,
+            ReconcileDeliveryAction::MarkFailed => ReconcileAction::MarkFailed,
+        };
+        let status = durable
+            .reconcile_unknown(effect_id, durable_action, authorized)
+            .await?;
+        if let Some(job) = self.find_job_for_effect(case_key, effect_id).await? {
+            match action {
+                ReconcileDeliveryAction::ConfirmDelivered {
+                    remote_message_id,
+                    remote_thread_id,
+                } => {
+                    self.record_copy_outcome(
+                        case_key,
+                        &job,
+                        CopySyncStatus::Delivered,
+                        remote_message_id,
+                        remote_thread_id,
+                        "reconcile_delivered",
+                    )
+                    .await?;
+                }
+                ReconcileDeliveryAction::RequeuePending => {
+                    self.record_copy_outcome(
+                        case_key,
+                        &job,
+                        CopySyncStatus::Queued,
+                        None,
+                        job.thread_id.clone(),
+                        "reconcile_requeue",
+                    )
+                    .await?;
+                }
+                ReconcileDeliveryAction::MarkFailed => {
+                    self.record_copy_outcome(
+                        case_key,
+                        &job,
+                        CopySyncStatus::Failed,
+                        None,
+                        None,
+                        "reconcile_failed",
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(status)
+    }
+
+    async fn find_job_for_effect(
+        &self,
+        case_key: &OmniKey,
+        effect_id: &DurableEffectId,
+    ) -> Result<Option<DeliveryJob>, SupportHostError> {
+        let records = self.case_host.outbox_records(case_key).await?;
+        let Some(rec) = records.into_iter().find(|r| &r.id == effect_id) else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&rec.payload)?))
+    }
+
+    async fn record_copy_outcome(
+        &self,
+        case_key: &OmniKey,
+        job: &DeliveryJob,
+        status: CopySyncStatus,
+        remote_message_id: Option<String>,
+        remote_thread_id: Option<String>,
+        tag: &str,
+    ) -> Result<(), SupportHostError> {
+        let cmd_id = format!(
+            "copy:{}:{}:{}:{tag}",
+            job.message_id, job.binding_id, job.message_version
+        );
+        let _ = self
+            .case_host
+            .submit(
+                case_key,
+                &cmd_id,
+                SupportCommand::RecordCopyOutcome {
+                    org_id: job.org_id.clone(),
+                    message_id: job.message_id.clone(),
+                    binding_id: job.binding_id.clone(),
+                    version: job.message_version,
+                    integration_id: job.integration_id.clone(),
+                    status,
+                    remote_message_id,
+                    remote_thread_id,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+fn build_outbound_delivery(job: &DeliveryJob) -> (ChannelPeer, OmniReply) {
+    let mut peer = ChannelPeer {
+        user: ChannelUserId::new(
+            job.channel.clone(),
+            job.owner_account_id
+                .clone()
+                .unwrap_or_else(|| job.binding_id.clone()),
+        ),
+        conversation_id: job.conversation_id.clone(),
+        workspace_id: Some(job.integration_id.to_string()),
+        thread_id: job.thread_id.clone(),
+        display_name: None,
+        locale: None,
+    };
+    if job.channel.is_slack()
+        && peer.thread_id.is_none()
+        && let Some(reply_ts) = &job.reply_to_remote_message_id
+    {
+        peer.thread_id = Some(reply_ts.clone());
+    }
+
+    let mut options = ChannelOptions::new().with_ext::<SupportDeliveryMeta>(|meta| {
+        meta.case_id.clone_from(&job.case_id);
+        meta.message_id.clone_from(&job.message_id);
+        meta.binding_id.clone_from(&job.binding_id);
+        meta.author_account_id.clone_from(&job.author_account_id);
+        meta.reply_to_remote_message_id
+            .clone_from(&job.reply_to_remote_message_id);
+        meta.thread_id.clone_from(&job.thread_id);
+    });
+
+    if job.channel.is_telegram() {
+        options = options.with_telegram(|tg| {
+            tg.reply_to_message_id = job
+                .reply_to_remote_message_id
+                .as_deref()
+                .and_then(|raw| raw.parse::<i64>().ok());
+            tg.message_thread_id = job
+                .thread_id
+                .as_deref()
+                .and_then(|raw| raw.parse::<i64>().ok());
+        });
+    } else if job.channel.is_slack()
+        && let Some(ts) = peer.thread_id.as_deref()
+    {
+        options
+            .extensions
+            .insert(ChannelId::SLACK, json!({ "thread_ts": ts }));
+    }
+
+    let reply = OmniReply::Text {
+        text: OmniRichText::plain(job.text.clone()),
+        options,
+    };
+    (peer, reply)
+}
+
+mod btreemap_entries {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S, K, V>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        K: Serialize,
+        V: Serialize,
+    {
+        let entries: Vec<(&K, &V)> = map.iter().collect();
+        entries.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        let entries: Vec<(K, V)> = Vec::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}

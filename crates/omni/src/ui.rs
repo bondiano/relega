@@ -34,6 +34,9 @@ pub struct TelegramOptions {
     pub protect_content: bool,
     /// Optional forum topic / thread ID.
     pub message_thread_id: Option<i64>,
+    /// Optional target Telegram `message_id` to reply to (`reply_parameters`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<i64>,
     /// Disable URL link preview expansion.
     pub disable_web_page_preview: bool,
 }

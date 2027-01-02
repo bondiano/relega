@@ -40,7 +40,7 @@ use relega_telegram_client::requests::{
 use relega_telegram_client::stream::DraftTarget;
 use relega_telegram_client::{Client, ClientError, Execute, FileSource, InputFile, Transport};
 use relega_telegram_reqwest::{TransportError as ReqwestError, telegram as reqwest_telegram};
-use relega_telegram_types::model::{LinkPreviewOptions, Message, Update};
+use relega_telegram_types::model::{LinkPreviewOptions, Message, ReplyParameters, Update};
 use relega_tokio::DraftRegistry;
 #[cfg(feature = "telegram-webhook")]
 use subtle::ConstantTimeEq as _;
@@ -55,7 +55,7 @@ use crate::event::OmniCommandSpec;
 use crate::i18n::OmniI18n;
 use crate::runtime::{
     OmniActor, OmniFuture, OmniPushSink, OmniReply, OmniRuntime, OmniTurnResult,
-    telegram_callback_info, telegram_event_from_update,
+    PushDeliveryStatus, telegram_callback_info, telegram_event_from_update,
 };
 use crate::stream::OmniStreamSpec;
 use crate::ui::{
@@ -638,6 +638,11 @@ fn build_send_message(chat_id: i64, html: String, opts: &TelegramOptions) -> Sen
     if let Some(tid) = opts.message_thread_id {
         req.message_thread_id = Some(tid);
     }
+    if let Some(reply_id) = opts.reply_to_message_id {
+        let mut rp = ReplyParameters::new();
+        rp.message_id = Some(reply_id);
+        req.reply_parameters = Some(rp);
+    }
     if opts.disable_web_page_preview {
         let mut lp = LinkPreviewOptions::new();
         lp.is_disabled = Some(true);
@@ -763,6 +768,147 @@ where
             }
             Ok(())
         })
+    }
+
+    fn deliver_push_receipt<'a>(
+        &'a self,
+        peer: &'a ChannelPeer,
+        replies: &'a [OmniReply],
+    ) -> OmniFuture<'a, PushDeliveryStatus> {
+        Box::pin(async move {
+            let chat_id: i64 = match peer.conversation_id.parse() {
+                Ok(id) => id,
+                Err(err) => {
+                    return PushDeliveryStatus::Failed {
+                        error: format!(
+                            "invalid Telegram chat_id `{}`: {err}",
+                            peer.conversation_id
+                        ),
+                        retryable: false,
+                    };
+                }
+            };
+            let thread_id = peer
+                .thread_id
+                .as_deref()
+                .and_then(|raw| raw.parse::<i64>().ok());
+            let mut last_message_id: Option<String> = None;
+            let mut last_thread_id: Option<String> = thread_id.map(|t| t.to_string());
+            for reply in replies {
+                match self.deliver_one_receipt(chat_id, thread_id, reply).await {
+                    Ok((msg_id, tid)) => {
+                        if msg_id.is_some() {
+                            last_message_id = msg_id;
+                        }
+                        if tid.is_some() {
+                            last_thread_id = tid;
+                        }
+                    }
+                    Err(error) => {
+                        return PushDeliveryStatus::Failed {
+                            error,
+                            retryable: true,
+                        };
+                    }
+                }
+            }
+            PushDeliveryStatus::Delivered {
+                remote_message_id: last_message_id,
+                remote_thread_id: last_thread_id,
+            }
+        })
+    }
+}
+
+impl<T, S> TelegramPushSink<T, S>
+where
+    T: Transport + Send + Sync + 'static,
+    T::Error: Display,
+    S: KeyValueStore + Clone + 'static,
+{
+    async fn deliver_one_receipt(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply: &OmniReply,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        match reply {
+            OmniReply::Screen(screen) => {
+                let (html, kb) = screen.render_telegram();
+                let mut opts = screen.options.telegram.clone();
+                if opts.message_thread_id.is_none() {
+                    opts.message_thread_id = thread_id;
+                }
+                let mut send = build_send_message(chat_id, html, &opts);
+                send.reply_markup = Some(ReplyMarkup::InlineKeyboardMarkup(kb));
+                let msg = self
+                    .client
+                    .execute(send)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok((
+                    Some(msg.message_id.to_string()),
+                    msg.message_thread_id.map(|t| t.to_string()),
+                ))
+            }
+            OmniReply::Text { text, options } | OmniReply::Notice { text, options, .. } => {
+                let mut opts = options.telegram.clone();
+                if opts.message_thread_id.is_none() {
+                    opts.message_thread_id = thread_id;
+                }
+                let send = build_send_message(chat_id, text.to_telegram_html(), &opts);
+                let msg = self
+                    .client
+                    .execute(send)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok((
+                    Some(msg.message_id.to_string()),
+                    msg.message_thread_id.map(|t| t.to_string()),
+                ))
+            }
+            OmniReply::Form(form) => {
+                if let Some(prompt) = form.render_telegram_prompt(0) {
+                    let opts = TelegramOptions {
+                        message_thread_id: thread_id,
+                        ..TelegramOptions::default()
+                    };
+                    let send = build_send_message(chat_id, prompt, &opts);
+                    let msg = self
+                        .client
+                        .execute(send)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    return Ok((Some(msg.message_id.to_string()), None));
+                }
+                Ok((None, None))
+            }
+            OmniReply::Attachment {
+                attachment,
+                options,
+            } => {
+                let mut opts = options.telegram.clone();
+                if opts.message_thread_id.is_none() {
+                    opts.message_thread_id = thread_id;
+                }
+                deliver_telegram_attachment(
+                    &self.client,
+                    chat_id,
+                    attachment,
+                    &opts,
+                    &self.delivery,
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+                Ok((None, None))
+            }
+            OmniReply::Stream(spec) => {
+                deliver_telegram_stream(&self.client, chat_id, thread_id, spec, &self.delivery)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok((None, None))
+            }
+        }
     }
 }
 
