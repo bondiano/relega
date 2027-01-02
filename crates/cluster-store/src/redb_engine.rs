@@ -670,6 +670,26 @@ fn reap_stale_install_sessions(installs: &mut BTreeMap<(usize, u64), InstallSess
 }
 
 impl RedbShardStore {
+    fn next_checkpoint_deadline(
+        shard: usize,
+        checkpoint_interval: Duration,
+        initial: bool,
+    ) -> Instant {
+        let now = Instant::now();
+        if !initial {
+            return now + checkpoint_interval;
+        }
+        let interval_ms = u64::try_from(checkpoint_interval.as_millis()).unwrap_or(u64::MAX);
+        let stagger_ms = if interval_ms > 1 {
+            // Deterministic golden-ratio phase spread across [0, checkpoint_interval) so
+            // multi-shard nodes never trigger a simultaneous N-shard fsync thundering herd.
+            ((shard as u64).wrapping_mul(618) % 1_000) * interval_ms / 1_000
+        } else {
+            0
+        };
+        now + checkpoint_interval + Duration::from_millis(stagger_ms)
+    }
+
     fn should_checkpoint_now(&self, shard: usize, final_slot: u64) -> bool {
         match self.durability_mode {
             RedbDurabilityMode::ImmediatePerBatch => true,
@@ -681,19 +701,30 @@ impl RedbShardStore {
                     .checkpoints
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let (last_slot, last_at) =
-                    *guard.entry(shard).or_insert_with(|| (0, Instant::now()));
+                let (last_slot, next_due) = *guard.entry(shard).or_insert_with(|| {
+                    (
+                        0,
+                        Self::next_checkpoint_deadline(shard, checkpoint_interval, true),
+                    )
+                });
                 final_slot.saturating_sub(last_slot) >= checkpoint_slots.max(1)
-                    || last_at.elapsed() >= checkpoint_interval
+                    || Instant::now() >= next_due
             }
         }
     }
 
     fn record_checkpoint(&self, shard: usize, slot: u64) {
+        let next_due = match self.durability_mode {
+            RedbDurabilityMode::ImmediatePerBatch => Instant::now(),
+            RedbDurabilityMode::WalBackedCheckpoint {
+                checkpoint_interval,
+                ..
+            } => Self::next_checkpoint_deadline(shard, checkpoint_interval, false),
+        };
         self.checkpoints
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(shard, (slot, Instant::now()));
+            .insert(shard, (slot, next_due));
         record_redb_checkpoint();
         debug!(shard, slot, "flushed durable redb Immediate checkpoint");
     }

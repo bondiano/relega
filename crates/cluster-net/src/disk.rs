@@ -2035,12 +2035,13 @@ fn run_disk_pool_worker(
         // burns multi-millisecond artificial sleep per wave.
         if group_wal.is_some() && first_groupable && sync_jobs > 0 && sync_jobs < coalesce_target {
             let fsync_us = ewma_fsync_us.load(Ordering::Relaxed);
+            let cap_us = if coalesce_target >= 32 { 4_500 } else { 2_000 };
             let max_us = if fsync_us == 0 {
                 500
             } else {
-                fsync_us.saturating_mul(2).clamp(400, 2_000)
+                fsync_us.saturating_mul(2).clamp(400, cap_us)
             };
-            let idle_us = (max_us / 3).clamp(120, 600);
+            let idle_us = (max_us / 3).clamp(120, cap_us / 3);
             let deadline = Instant::now() + Duration::from_micros(max_us);
             let idle_gap = Duration::from_micros(idle_us);
             while sync_jobs < coalesce_target && batch.len() < MAX_DRAIN {

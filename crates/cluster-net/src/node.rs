@@ -71,6 +71,13 @@ const TICK_MS: u64 = 25;
 const MAX_GROUP_COMMIT_BATCH: usize = 128;
 const BATCH_IMMEDIATE_THRESHOLD: usize = 32;
 const SINGLE_SHARD_COALESCE_MAX_US: u64 = 450;
+const SINGLE_SHARD_REMOTE_COALESCE_MIN_US: u64 = 250;
+const SINGLE_SHARD_REMOTE_COALESCE_MAX_US: u64 = 900;
+const REMOTE_FORWARD_BURST_WINDOW: Duration = Duration::from_millis(50);
+const MAX_FORWARD_BATCH: usize = 64;
+const MAX_FORWARD_BATCH_BYTES: usize = 128 * 1024;
+const FORWARD_BATCH_COALESCE_US: u64 = 80;
+const FORWARD_BATCHER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const MULTI_SHARD_BATCH_WINDOW_MAX_US: u64 = 6_000;
 const MULTI_SHARD_BATCH_MIN_LINGER_MAX_US: u64 = 1_000;
 const MAX_CHUNK_TRANSFERS: usize = 64;
@@ -834,6 +841,10 @@ impl ProposalReply {
         matches!(self, Self::Opaque(_) | Self::RemoteOpaque(_))
     }
 
+    const fn is_remote(&self) -> bool {
+        matches!(self, Self::RemoteOutcome(_) | Self::RemoteOpaque(_))
+    }
+
     fn send_err(self, err: ClusterError) {
         match self {
             Self::Outcome(tx) => {
@@ -864,6 +875,43 @@ impl ProposalReply {
                 });
             }
         }
+    }
+}
+
+enum ForwardBatchOutcome {
+    Outcome(Outcome),
+    NotLeader(Option<NodeId>),
+    Err(ClusterError),
+    Fallback,
+}
+
+struct ForwardProposeItem {
+    command: Command,
+    approx_bytes: usize,
+    deadline: Instant,
+    reply: oneshot::Sender<ForwardBatchOutcome>,
+}
+
+struct AtomicInFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for AtomicInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn is_pure_admit_batch(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Batch(items)
+            if !items.is_empty() && items.iter().all(|c| matches!(c, Command::Admit { .. }))
+    )
+}
+
+fn command_op_count(cmd: &Command) -> usize {
+    match cmd {
+        Command::Batch(items) if !items.is_empty() => items.len(),
+        _ => 1,
     }
 }
 
@@ -1104,6 +1152,7 @@ struct NodeInner {
     shard_last_slots: RwLock<BTreeMap<usize, u64>>,
     shard_learners: RwLock<BTreeMap<usize, usize>>,
     known_leaders: RwLock<BTreeMap<usize, NodeId>>,
+    forward_batchers: RwLock<BTreeMap<(NodeId, usize), mpsc::Sender<ForwardProposeItem>>>,
     telemetry: ClusterTelemetry,
     peers: RwLock<BTreeMap<NodeId, PeerTx>>,
     per_peer_rpc_sems: RwLock<BTreeMap<NodeId, Arc<Semaphore>>>,
@@ -1334,6 +1383,7 @@ impl ClusterNode {
                     .collect(),
             ),
             known_leaders: RwLock::new(BTreeMap::new()),
+            forward_batchers: RwLock::new(BTreeMap::new()),
             telemetry: ClusterTelemetry::default(),
             peers: RwLock::new(BTreeMap::new()),
             per_peer_rpc_sems: RwLock::new(BTreeMap::new()),
@@ -2414,7 +2464,7 @@ impl ClusterNode {
                 if leader == self.node_id()
                     || is_blocked(&self.inner, leader)
                     || !is_peer_connected(&self.inner, leader)
-                    || !self.voters_for_shard(shard).contains(&leader)
+                    || !self.inner.membership.is_voter_for_shard(shard, leader)
                 {
                     break;
                 }
@@ -2423,6 +2473,29 @@ impl ClusterNode {
                     return Err(ClusterError::Unknown);
                 }
                 let fwd_deadline = rem.min(Duration::from_secs(5));
+                if matches!(command, Command::Admit { .. }) {
+                    match forward_admit_batched(
+                        &self.inner,
+                        leader,
+                        shard,
+                        command.clone(),
+                        fwd_deadline,
+                    )
+                    .await
+                    {
+                        Ok(ForwardBatchOutcome::Outcome(out)) => return Ok(out),
+                        Ok(ForwardBatchOutcome::NotLeader(leader_hint)) => {
+                            set_known_leader(&self.inner, shard, leader_hint);
+                            hops += 1;
+                            continue;
+                        }
+                        Ok(ForwardBatchOutcome::Err(err)) | Err(err) => return Err(err),
+                        Ok(ForwardBatchOutcome::Fallback) => {
+                            clear_known_leader_if(&self.inner, shard, leader);
+                            break;
+                        }
+                    }
+                }
                 let fwd_ms = u64::try_from(fwd_deadline.as_millis())
                     .unwrap_or(u64::MAX)
                     .max(1);
@@ -2581,7 +2654,7 @@ impl ClusterNode {
                 if leader == self.node_id()
                     || is_blocked(&self.inner, leader)
                     || !is_peer_connected(&self.inner, leader)
-                    || !self.voters_for_shard(shard).contains(&leader)
+                    || !self.inner.membership.is_voter_for_shard(shard, leader)
                 {
                     break;
                 }
@@ -2782,7 +2855,7 @@ impl ClusterNode {
                 if leader == self.node_id()
                     || is_blocked(&self.inner, leader)
                     || !is_peer_connected(&self.inner, leader)
-                    || !self.voters_for_shard(shard).contains(&leader)
+                    || !self.inner.membership.is_voter_for_shard(shard, leader)
                 {
                     break;
                 }
@@ -4320,6 +4393,283 @@ impl Drop for RpcWaiterGuard<'_> {
     }
 }
 
+async fn forward_admit_batched(
+    node: &Arc<NodeInner>,
+    leader: NodeId,
+    shard: usize,
+    command: Command,
+    deadline: Duration,
+) -> Result<ForwardBatchOutcome, ClusterError> {
+    if *node.shutdown_tx.borrow() {
+        return Err(ClusterError::Halted);
+    }
+    let approx_bytes = command_approx_bytes(&command);
+    let abs_deadline = Instant::now() + deadline;
+    let mut cmd_slot = Some(command);
+    for _ in 0..2 {
+        let tx = get_or_spawn_forward_batcher(node, leader, shard);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let item = ForwardProposeItem {
+            command: cmd_slot.take().expect("command present"),
+            approx_bytes,
+            deadline: abs_deadline,
+            reply: reply_tx,
+        };
+        let rem = abs_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ClusterError::Unknown);
+        }
+        match timeout(rem, tx.send(item)).await {
+            Ok(Ok(())) => {
+                let rem_wait = abs_deadline.saturating_duration_since(Instant::now());
+                return match timeout(rem_wait, reply_rx).await {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(_)) => {
+                        if *node.shutdown_tx.borrow() {
+                            Err(ClusterError::Halted)
+                        } else {
+                            Ok(ForwardBatchOutcome::Fallback)
+                        }
+                    }
+                    Err(_) => Err(ClusterError::Unknown),
+                };
+            }
+            Ok(Err(mpsc::error::SendError(returned))) => {
+                // Batcher exited on idle concurrently; recreate once and retry.
+                cmd_slot = Some(returned.command);
+                node.forward_batchers
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&(leader, shard));
+            }
+            Err(_) => return Err(ClusterError::Unknown),
+        }
+    }
+    Ok(ForwardBatchOutcome::Fallback)
+}
+
+fn get_or_spawn_forward_batcher(
+    node: &Arc<NodeInner>,
+    leader: NodeId,
+    shard: usize,
+) -> mpsc::Sender<ForwardProposeItem> {
+    if let Some(tx) = node
+        .forward_batchers
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(leader, shard))
+        .filter(|tx| !tx.is_closed())
+        .cloned()
+    {
+        return tx;
+    }
+    let mut map = node
+        .forward_batchers
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(tx) = map.get(&(leader, shard)).filter(|tx| !tx.is_closed()) {
+        return tx.clone();
+    }
+    let (tx, rx) = mpsc::channel(512);
+    map.insert((leader, shard), tx.clone());
+    let node_ref = Arc::clone(node);
+    let sd = node.shutdown_tx.subscribe();
+    tokio::spawn(run_forward_batcher(node_ref, leader, shard, rx, sd));
+    tx
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "adaptive burst coalescing and pipelined forwarded-batch RPC dispatch for a single (leader, shard)"
+)]
+async fn run_forward_batcher(
+    node: Arc<NodeInner>,
+    leader: NodeId,
+    shard: usize,
+    mut rx: mpsc::Receiver<ForwardProposeItem>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut last_burst_at: Option<Instant> = None;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let first = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            res = timeout(FORWARD_BATCHER_IDLE_TIMEOUT, rx.recv()) => match res {
+                Ok(Some(item)) => item,
+                Ok(None) | Err(_) => break,
+            },
+        };
+        if first.reply.is_closed() {
+            continue;
+        }
+        let mut batch = Vec::with_capacity(MAX_FORWARD_BATCH);
+        let mut batch_bytes = first.approx_bytes;
+        batch.push(first);
+        while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
+            match rx.try_recv() {
+                Ok(item) => {
+                    if item.reply.is_closed() {
+                        continue;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
+                    batch.push(item);
+                }
+                Err(_) => break,
+            }
+        }
+        let recent_burst = last_burst_at.is_some_and(|t| t.elapsed() < REMOTE_FORWARD_BURST_WINDOW);
+        if batch.len() < MAX_FORWARD_BATCH
+            && batch_bytes < MAX_FORWARD_BATCH_BYTES
+            && (in_flight.load(Ordering::Relaxed) > 0 || recent_burst)
+        {
+            let due = Instant::now() + Duration::from_micros(FORWARD_BATCH_COALESCE_US);
+            while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    () = sleep_until(due) => break,
+                    maybe = rx.recv() => match maybe {
+                        Some(item) => {
+                            if item.reply.is_closed() {
+                                continue;
+                            }
+                            batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
+                            batch.push(item);
+                            while batch.len() < MAX_FORWARD_BATCH
+                                && batch_bytes < MAX_FORWARD_BATCH_BYTES
+                            {
+                                match rx.try_recv() {
+                                    Ok(next) => {
+                                        if next.reply.is_closed() {
+                                            continue;
+                                        }
+                                        batch_bytes = batch_bytes.saturating_add(next.approx_bytes);
+                                        batch.push(next);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if batch.len() > 1 {
+            last_burst_at = Some(Instant::now());
+        }
+        let now = Instant::now();
+        let rpc_deadline = batch
+            .iter()
+            .map(|item| item.deadline.saturating_duration_since(now))
+            .max()
+            .unwrap_or(Duration::from_secs(1))
+            .clamp(Duration::from_millis(50), Duration::from_secs(5));
+        let fwd_ms = u64::try_from(rpc_deadline.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let is_single = batch.len() == 1;
+        let encoded = if is_single {
+            encode_command(&batch[0].command)
+        } else {
+            let cmds: Vec<Command> = batch.iter().map(|item| item.command.clone()).collect();
+            encode_command(&Command::Batch(cmds))
+        };
+        let waiters: Vec<oneshot::Sender<ForwardBatchOutcome>> =
+            batch.into_iter().map(|item| item.reply).collect();
+        in_flight.fetch_add(1, Ordering::Relaxed);
+        let guard = AtomicInFlightGuard(Arc::clone(&in_flight));
+        let node_ref = Arc::clone(&node);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let res = send_peer_rpc_inner(
+                &node_ref,
+                leader,
+                shard,
+                RpcBody::Propose {
+                    command: encoded,
+                    deadline_ms: fwd_ms,
+                },
+                rpc_deadline,
+            )
+            .await;
+            match res {
+                Ok(RpcResult::Outcome(raw)) => match decode_outcome(&raw) {
+                    Ok(out) if is_single => {
+                        if let Some(tx) = waiters.into_iter().next() {
+                            let _ = tx.send(ForwardBatchOutcome::Outcome(out));
+                        }
+                    }
+                    Ok(Outcome::Batch(outcomes)) if outcomes.len() == waiters.len() => {
+                        for (tx, out) in waiters.into_iter().zip(outcomes) {
+                            let _ = tx.send(ForwardBatchOutcome::Outcome(out));
+                        }
+                    }
+                    Ok(_) => {
+                        for tx in waiters {
+                            let _ = tx.send(ForwardBatchOutcome::Fallback);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:?}");
+                        for tx in waiters {
+                            let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Wire(
+                                WireError::Decode(msg.clone()),
+                            )));
+                        }
+                    }
+                },
+                Ok(RpcResult::NotLeader { leader_hint }) => {
+                    for tx in waiters {
+                        let _ = tx.send(ForwardBatchOutcome::NotLeader(leader_hint));
+                    }
+                }
+                Ok(RpcResult::Error { code, .. }) if code == "backpressure" => {
+                    for tx in waiters {
+                        let _ = tx.send(ForwardBatchOutcome::Err(
+                            ClusterError::AdmissionBackpressure,
+                        ));
+                    }
+                }
+                Ok(RpcResult::Error { code, .. }) if code == "overloaded" => {
+                    for tx in waiters {
+                        let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Overloaded));
+                    }
+                }
+                Ok(RpcResult::Error { code, message })
+                    if code != "unknown" && code != "not_voter" =>
+                {
+                    for tx in waiters {
+                        let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Rejected {
+                            code: code.clone(),
+                            message: message.clone(),
+                        }));
+                    }
+                }
+                _ => {
+                    for tx in waiters {
+                        let _ = tx.send(ForwardBatchOutcome::Fallback);
+                    }
+                }
+            }
+        });
+    }
+    let mut map = node
+        .forward_batchers
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if map
+        .get(&(leader, shard))
+        .is_some_and(mpsc::Sender::is_closed)
+    {
+        map.remove(&(leader, shard));
+    }
+}
+
 async fn send_peer_rpc_inner(
     inner: &Arc<NodeInner>,
     peer: NodeId,
@@ -4330,18 +4680,27 @@ async fn send_peer_rpc_inner(
     if is_blocked(inner, peer) {
         return Err(ClusterError::Unknown);
     }
-    let addr = inner
-        .membership
-        .addr_of(peer)
-        .ok_or(ClusterError::Unknown)?;
-    ensure_peer_connection(inner, peer, addr).await?;
     let req_id = inner.next_rpc_id.fetch_add(1, Ordering::Relaxed);
     let frame = WireFrame::RpcRequest {
         req_id,
         shard,
         body,
     };
-    let (conn_id, peer_tx) = {
+    let existing = {
+        let guard = inner.peers.read().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(&peer)
+            .filter(|p| !p.is_closed())
+            .map(|p| (p.conn_id, p.lane_for(&frame).clone()))
+    };
+    let (conn_id, peer_tx) = if let Some(pair) = existing {
+        pair
+    } else {
+        let addr = inner
+            .membership
+            .addr_of(peer)
+            .ok_or(ClusterError::Unknown)?;
+        ensure_peer_connection(inner, peer, addr).await?;
         let guard = inner.peers.read().unwrap_or_else(PoisonError::into_inner);
         let Some(p) = guard.get(&peer) else {
             return Err(ClusterError::Unknown);
@@ -4645,14 +5004,19 @@ async fn run_shard_opaque_applier(
                     meta.push((item.slot, item.outcome, item.active));
                 }
                 let last_slot = slot_cmds.last().map_or(0, |(s, _)| *s);
-                let apply_res = if engine.apply_is_nonblocking(shard, last_slot) {
-                    Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
-                } else {
-                    spawn_blocking(move || {
-                        apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds)
-                    })
-                    .await
-                };
+                // Inline non-blocking `redb` applies on single-shard nodes (no group WAL) to avoid
+                // `spawn_blocking` wakeup jitter, while offloading multi-shard nodes so concurrent
+                // `pwrite` commits never stall Tokio async worker threads or shatter
+                // `MultiShardBatchBarrier` lockstep across sibling shards.
+                let apply_res =
+                    if node.group_wal.is_none() && engine.apply_is_nonblocking(shard, last_slot) {
+                        Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
+                    } else {
+                        spawn_blocking(move || {
+                            apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds)
+                        })
+                        .await
+                    };
                 applier_in_flight.fetch_sub(batch_len, Ordering::Relaxed);
 
                 match apply_res {
@@ -4995,18 +5359,39 @@ impl ActiveProposal {
             }
             Self::Batch(items) => match outcome {
                 Outcome::Batch(outcomes) => {
+                    let mut out_iter = outcomes.into_iter();
                     let mut op_iter = opaque_replies.into_iter();
-                    for (pending, out) in items.into_iter().zip(outcomes) {
-                        let opaque = op_iter.next().flatten();
-                        if let Some(reply) = pending.reply {
-                            reply.resolve(slot, out, opaque);
+                    for pending in items {
+                        if is_pure_admit_batch(&pending.command) {
+                            let count = command_op_count(&pending.command);
+                            let sub_outcomes: Vec<Outcome> =
+                                out_iter.by_ref().take(count).collect();
+                            for _ in 0..count {
+                                let _ = op_iter.next();
+                            }
+                            if let Some(reply) = pending.reply {
+                                reply.resolve(slot, Outcome::Batch(sub_outcomes), None);
+                            }
+                        } else if let Some(out) = out_iter.next() {
+                            let opaque = op_iter.next().flatten();
+                            if let Some(reply) = pending.reply {
+                                reply.resolve(slot, out, opaque);
+                            }
                         }
                     }
                 }
                 other => {
                     let mut op_iter = opaque_replies.into_iter();
                     for pending in items {
-                        let opaque = op_iter.next().flatten();
+                        let count = command_op_count(&pending.command);
+                        let opaque = if count == 1 {
+                            op_iter.next().flatten()
+                        } else {
+                            for _ in 0..count {
+                                let _ = op_iter.next();
+                            }
+                            None
+                        };
                         if let Some(reply) = pending.reply {
                             reply.resolve(slot, other.clone(), opaque);
                         }
@@ -5035,11 +5420,29 @@ impl ActiveProposal {
                 let mut any_opaque = false;
                 match outcome {
                     Outcome::Batch(outcomes) => {
-                        for (pending, out) in items.iter_mut().zip(outcomes.iter()) {
-                            if pending.reply.as_ref().is_some_and(ProposalReply::is_opaque) {
-                                any_opaque = true;
-                            } else if let Some(reply) = pending.reply.take() {
-                                reply.resolve(slot, out.clone(), None);
+                        let mut offset = 0_usize;
+                        for pending in &mut items {
+                            if is_pure_admit_batch(&pending.command) {
+                                let count = command_op_count(&pending.command);
+                                let end = offset.saturating_add(count).min(outcomes.len());
+                                if let Some(reply) = pending.reply.take() {
+                                    reply.resolve(
+                                        slot,
+                                        Outcome::Batch(outcomes[offset..end].to_vec()),
+                                        None,
+                                    );
+                                }
+                                offset = end;
+                            } else {
+                                if let Some(out) = outcomes.get(offset) {
+                                    if pending.reply.as_ref().is_some_and(ProposalReply::is_opaque)
+                                    {
+                                        any_opaque = true;
+                                    } else if let Some(reply) = pending.reply.take() {
+                                        reply.resolve(slot, out.clone(), None);
+                                    }
+                                }
+                                offset = offset.saturating_add(1);
                             }
                         }
                     }
@@ -5083,33 +5486,49 @@ impl ActiveProposal {
 fn pop_next_live_proposal(
     control_queue: &mut VecDeque<PendingProposal>,
     admit_queue: &mut VecDeque<PendingProposal>,
+    admit_queue_ops: &mut usize,
     pending_bytes: &mut usize,
 ) -> Option<PendingProposal> {
-    while let Some(next) = control_queue
-        .pop_front()
-        .or_else(|| admit_queue.pop_front())
-    {
+    loop {
+        let (next, from_admit) = if let Some(item) = control_queue.pop_front() {
+            (item, false)
+        } else {
+            let item = admit_queue.pop_front()?;
+            (item, true)
+        };
+        if from_admit {
+            *admit_queue_ops = admit_queue_ops.saturating_sub(command_op_count(&next.command));
+        }
         *pending_bytes = pending_bytes.saturating_sub(next.approx_bytes);
         if !next.reply.as_ref().is_some_and(ProposalReply::is_closed) {
             return Some(next);
         }
     }
-    None
 }
 
 fn pop_next_batchable(
     queue: &mut VecDeque<PendingProposal>,
+    mut admit_queue_ops: Option<&mut usize>,
     pending_bytes: &mut usize,
+    remaining_slots: usize,
 ) -> Option<PendingProposal> {
     while let Some(front) = queue.front() {
         if front.reply.as_ref().is_some_and(ProposalReply::is_closed) {
             if let Some(dropped) = queue.pop_front() {
+                if let Some(ops) = admit_queue_ops.as_deref_mut() {
+                    *ops = ops.saturating_sub(command_op_count(&dropped.command));
+                }
                 *pending_bytes = pending_bytes.saturating_sub(dropped.approx_bytes);
             }
             continue;
         }
-        if front.command.is_batchable() {
+        let batchable = front.command.is_batchable() || is_pure_admit_batch(&front.command);
+        let ops = command_op_count(&front.command);
+        if batchable && ops <= remaining_slots {
             let item = queue.pop_front()?;
+            if let Some(ops_ctr) = admit_queue_ops {
+                *ops_ctr = ops_ctr.saturating_sub(ops);
+            }
             *pending_bytes = pending_bytes.saturating_sub(item.approx_bytes);
             return Some(item);
         }
@@ -5119,23 +5538,32 @@ fn pop_next_batchable(
 }
 
 /// Dequeue either one standalone command or a group-committed [`Command::Batch`] of up to
-/// [`MAX_GROUP_COMMIT_BATCH`] queued batchable commands (preserving control priority).
+/// [`MAX_GROUP_COMMIT_BATCH`] queued batchable commands (preserving control priority and
+/// flattening forwarded pure-admit batches cleanly).
 fn pop_next_active_proposal(
     control_queue: &mut VecDeque<PendingProposal>,
     admit_queue: &mut VecDeque<PendingProposal>,
+    admit_queue_ops: &mut usize,
     pending_bytes: &mut usize,
 ) -> Option<(ActiveProposal, Command)> {
-    let first = pop_next_live_proposal(control_queue, admit_queue, pending_bytes)?;
-    if !first.command.is_batchable() {
+    let first = pop_next_live_proposal(control_queue, admit_queue, admit_queue_ops, pending_bytes)?;
+    let first_batchable = first.command.is_batchable() || is_pure_admit_batch(&first.command);
+    if !first_batchable {
         let cmd = first.command.clone();
         return Some((ActiveProposal::Single(first), cmd));
     }
+    let mut total_ops = command_op_count(&first.command);
     let mut batch = Vec::new();
     batch.push(first);
-    while batch.len() < MAX_GROUP_COMMIT_BATCH {
-        if let Some(next) = pop_next_batchable(control_queue, pending_bytes) {
+    while total_ops < MAX_GROUP_COMMIT_BATCH {
+        let rem = MAX_GROUP_COMMIT_BATCH - total_ops;
+        if let Some(next) = pop_next_batchable(control_queue, None, pending_bytes, rem) {
+            total_ops += command_op_count(&next.command);
             batch.push(next);
-        } else if let Some(next) = pop_next_batchable(admit_queue, pending_bytes) {
+        } else if let Some(next) =
+            pop_next_batchable(admit_queue, Some(admit_queue_ops), pending_bytes, rem)
+        {
+            total_ops += command_op_count(&next.command);
             batch.push(next);
         } else {
             break;
@@ -5146,7 +5574,14 @@ fn pop_next_active_proposal(
         let cmd = only.command.clone();
         Some((ActiveProposal::Single(only), cmd))
     } else {
-        let cmds: Vec<Command> = batch.iter().map(|p| p.command.clone()).collect();
+        let mut cmds = Vec::with_capacity(total_ops);
+        for pending in &batch {
+            if let Command::Batch(sub) = &pending.command {
+                cmds.extend(sub.iter().cloned());
+            } else {
+                cmds.push(pending.command.clone());
+            }
+        }
         Some((ActiveProposal::Batch(batch), Command::Batch(cmds)))
     }
 }
@@ -5254,6 +5689,7 @@ struct BatchBarrierTicket {
 struct ShardDriverState {
     control_queue: VecDeque<PendingProposal>,
     admit_queue: VecDeque<PendingProposal>,
+    admit_queue_ops: usize,
     pending_bytes: usize,
     in_flight: BTreeMap<ProposalId, ActiveProposal>,
     read_waiters: BTreeMap<ReadId, PendingReadWaiter>,
@@ -5268,6 +5704,7 @@ struct ShardDriverState {
     auto_compact: AutoCompactTracker,
     recent_batch_size: usize,
     last_batch_at: Instant,
+    last_remote_propose_at: Option<Instant>,
     pending_force_flush: bool,
     batch_barrier: Option<BatchBarrierTicket>,
     applier_tx: Option<mpsc::Sender<ApplierItem>>,
@@ -5286,6 +5723,7 @@ impl ShardDriverState {
         Self {
             control_queue: VecDeque::new(),
             admit_queue: VecDeque::new(),
+            admit_queue_ops: 0,
             pending_bytes: 0,
             in_flight: BTreeMap::new(),
             read_waiters: BTreeMap::new(),
@@ -5300,6 +5738,7 @@ impl ShardDriverState {
             auto_compact: AutoCompactTracker::default(),
             recent_batch_size: 1,
             last_batch_at: Instant::now(),
+            last_remote_propose_at: None,
             pending_force_flush: false,
             batch_barrier: None,
             applier_tx,
@@ -5376,7 +5815,11 @@ impl ShardDriverState {
             if matches!(
                 item.command,
                 Command::Admit { .. } | Command::OpaqueLog { .. }
-            ) {
+            ) || is_pure_admit_batch(&item.command)
+            {
+                self.admit_queue_ops = self
+                    .admit_queue_ops
+                    .saturating_add(command_op_count(&item.command));
                 self.admit_queue.push_front(item);
             } else {
                 self.control_queue.push_front(item);
@@ -5419,6 +5862,7 @@ impl ShardDriverState {
                 reply.send_err(ClusterError::NotVoter(shard));
             }
         }
+        self.admit_queue_ops = 0;
         self.pending_bytes = 0;
     }
 
@@ -5444,6 +5888,7 @@ impl ShardDriverState {
                 reply.send_err(ClusterError::Halted);
             }
         }
+        self.admit_queue_ops = 0;
         self.pending_bytes = 0;
         for waiter in self.compact_waiters.drain(..) {
             let _ = waiter.reply.send(Err(ClusterError::Halted));
@@ -5484,7 +5929,9 @@ fn enqueue_shard_proposal(
         return;
     }
     let approx_bytes = command_approx_bytes(&command);
-    let is_data_write = matches!(command, Command::Admit { .. } | Command::OpaqueLog { .. });
+    let op_count = command_op_count(&command);
+    let is_data_write = matches!(command, Command::Admit { .. } | Command::OpaqueLog { .. })
+        || is_pure_admit_batch(&command);
     if is_data_write {
         if matches!(command, Command::OpaqueLog { .. })
             && driver.applier_tx.is_some()
@@ -5498,7 +5945,7 @@ fn enqueue_shard_proposal(
             reply.send_err(ClusterError::Overloaded);
             return;
         }
-        if driver.admit_queue.len() >= node.max_pending_admits {
+        if driver.admit_queue_ops >= node.max_pending_admits {
             node.telemetry.record_backpressure_rejected("admission");
             warn!(
                 node_id = node.worker.node,
@@ -5525,6 +5972,9 @@ fn enqueue_shard_proposal(
         reply.send_err(ClusterError::Overloaded);
         return;
     }
+    if reply.is_remote() {
+        driver.last_remote_propose_at = Some(Instant::now());
+    }
     driver.pending_bytes = driver.pending_bytes.saturating_add(approx_bytes);
     let pending = PendingProposal {
         command,
@@ -5532,6 +5982,7 @@ fn enqueue_shard_proposal(
         approx_bytes,
     };
     if is_data_write {
+        driver.admit_queue_ops = driver.admit_queue_ops.saturating_add(op_count);
         driver.admit_queue.push_back(pending);
     } else {
         driver.control_queue.push_back(pending);
@@ -5570,10 +6021,20 @@ fn should_coalesce_small_batch(
     node: &NodeInner,
     shard: usize,
     driver: &mut ShardDriverState,
+    remote_burst_active: bool,
 ) -> bool {
     let fsync_us = node.disk_pool.ewma_fsync_us();
     if node.group_wal.is_none() {
-        let delay = if fsync_us == 0 {
+        let delay = if remote_burst_active {
+            if fsync_us == 0 {
+                Duration::from_micros(SINGLE_SHARD_REMOTE_COALESCE_MIN_US)
+            } else {
+                Duration::from_micros((fsync_us / 2).clamp(
+                    SINGLE_SHARD_REMOTE_COALESCE_MIN_US,
+                    SINGLE_SHARD_REMOTE_COALESCE_MAX_US,
+                ))
+            }
+        } else if fsync_us == 0 {
             Duration::from_micros(80)
         } else {
             Duration::from_micros((fsync_us / 4).clamp(60, SINGLE_SHARD_COALESCE_MAX_US))
@@ -5700,11 +6161,19 @@ fn launch_pipelined_proposals(
             break;
         }
         drain_ready_proposals(rx, deferred, node, shard, replica, driver);
+        let remote_burst_active = driver
+            .last_remote_propose_at
+            .is_some_and(|t| t.elapsed() < REMOTE_FORWARD_BURST_WINDOW);
+        let immediate_threshold = if remote_burst_active {
+            MAX_GROUP_COMMIT_BATCH
+        } else {
+            BATCH_IMMEDIATE_THRESHOLD
+        };
         if !force_flush
             && driver.control_queue.is_empty()
             && replica.is_steady_leader()
-            && driver.admit_queue.len() < BATCH_IMMEDIATE_THRESHOLD
-            && should_coalesce_small_batch(node, shard, driver)
+            && driver.admit_queue_ops < immediate_threshold
+            && should_coalesce_small_batch(node, shard, driver, remote_burst_active)
         {
             break;
         }
@@ -5712,6 +6181,7 @@ fn launch_pipelined_proposals(
         let Some((active, cmd)) = pop_next_active_proposal(
             &mut driver.control_queue,
             &mut driver.admit_queue,
+            &mut driver.admit_queue_ops,
             &mut driver.pending_bytes,
         ) else {
             break;
@@ -6207,7 +6677,7 @@ fn build_shard_topology(
         voters: replica.config().all_voters(),
         steady_leader: replica.steady_leader().map(|b| (b.counter, b.node)),
         control_queue_len: driver.control_queue.len(),
-        admit_queue_len: driver.admit_queue.len(),
+        admit_queue_len: driver.admit_queue_ops,
         has_active_proposal: !driver.in_flight.is_empty(),
         chats_count,
         ownership_by_node,
@@ -7946,11 +8416,21 @@ async fn drive_peer_io<R, W>(
         }
         let _ = timeout(Duration::from_millis(100), writer.shutdown()).await;
     });
+    let peer_rpc_sem = per_peer_rpc_sem(&node, peer_id);
+    let peer_control_tx = node
+        .peers
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&peer_id)
+        .filter(|p| p.conn_id == conn_id)
+        .map(|p| p.control_tx.clone());
     run_peer_reader(
         Arc::clone(&node),
         peer_id,
         peer_role,
         conn_id,
+        peer_rpc_sem,
+        peer_control_tx,
         reader,
         evict_rx,
         shutdown,
@@ -7966,11 +8446,17 @@ async fn drive_peer_io<R, W>(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "caches per-peer RPC semaphore and control lane sender across the authenticated reader loop"
+)]
 async fn run_peer_reader<R>(
     node: Arc<NodeInner>,
     peer_id: NodeId,
     peer_role: NodeRole,
     conn_id: u64,
+    peer_rpc_sem: Arc<Semaphore>,
+    peer_control_tx: Option<mpsc::Sender<WireFrame>>,
     reader: R,
     mut evict_rx: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
@@ -7994,7 +8480,16 @@ async fn run_peer_reader<R>(
         if is_blocked(&node, peer_id) {
             return;
         }
-        handle_peer_frame(&node, peer_id, peer_role, conn_id, frame).await;
+        handle_peer_frame(
+            &node,
+            peer_id,
+            peer_role,
+            conn_id,
+            &peer_rpc_sem,
+            peer_control_tx.as_ref(),
+            frame,
+        )
+        .await;
     }
 }
 
@@ -8087,13 +8582,8 @@ fn per_peer_rpc_sem(node: &NodeInner, peer: NodeId) -> Arc<Semaphore> {
     )
 }
 
-fn should_redirect_to_known_leader(
-    node: &NodeInner,
-    shard: usize,
-    from: NodeId,
-    active_voters: &[NodeId],
-) -> Option<NodeId> {
-    if !active_voters.contains(&node.worker.node) {
+fn should_redirect_to_known_leader(node: &NodeInner, shard: usize, from: NodeId) -> Option<NodeId> {
+    if !node.membership.is_voter_for_shard(shard, node.worker.node) {
         return None;
     }
     let leader = node
@@ -8106,7 +8596,7 @@ fn should_redirect_to_known_leader(
         && leader != from
         && !is_blocked(node, leader)
         && is_peer_connected(node, leader)
-        && active_voters.contains(&leader)
+        && node.membership.is_voter_for_shard(shard, leader)
     {
         Some(leader)
     } else {
@@ -8121,6 +8611,8 @@ fn should_redirect_to_known_leader(
 fn spawn_rpc_handler(
     node: &Arc<NodeInner>,
     from: NodeId,
+    peer_rpc_sem: &Arc<Semaphore>,
+    cached_control_tx: Option<&mpsc::Sender<WireFrame>>,
     req_id: u64,
     shard: usize,
     body: RpcBody,
@@ -8143,7 +8635,7 @@ fn spawn_rpc_handler(
         });
         return;
     };
-    let Ok(peer_permit) = per_peer_rpc_sem(node, from).try_acquire_owned() else {
+    let Ok(peer_permit) = Arc::clone(peer_rpc_sem).try_acquire_owned() else {
         let node_ref = Arc::clone(node);
         tokio::spawn(async move {
             drop(global_permit);
@@ -8166,12 +8658,13 @@ fn spawn_rpc_handler(
     // `RpcBody::ProposeOpaque`: push directly onto the shard queue with a direct peer
     // `control_tx` reply handle so committed batch responses coalesce into a single TLS write
     // without per-RPC `tokio::spawn` overhead or wake jitter.
-    let peer_control_tx = node
-        .peers
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&from)
-        .map(|p| p.control_tx.clone());
+    let peer_control_tx = cached_control_tx.cloned().or_else(|| {
+        node.peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&from)
+            .map(|p| p.control_tx.clone())
+    });
     match body {
         RpcBody::Propose {
             command,
@@ -8181,9 +8674,8 @@ fn spawn_rpc_handler(
                 && let Some(tx) = node.shard_tx(shard)
                 && let Ok(cmd) = decode_command(&command, DEFAULT_MAX_BYTES)
             {
-                let active_voters = node.membership.voters_for_shard(shard);
                 let redirect = !cmd.is_reconfiguration()
-                    && should_redirect_to_known_leader(node, shard, from, &active_voters).is_some();
+                    && should_redirect_to_known_leader(node, shard, from).is_some();
                 if !redirect {
                     let remote = Box::new(RemoteRpcReply {
                         node: Arc::clone(node),
@@ -8250,56 +8742,54 @@ fn spawn_rpc_handler(
         } => {
             if let Some(control_tx) = peer_control_tx
                 && let Some(tx) = node.shard_tx(shard)
+                && should_redirect_to_known_leader(node, shard, from).is_none()
             {
-                let active_voters = node.membership.voters_for_shard(shard);
-                if should_redirect_to_known_leader(node, shard, from, &active_voters).is_none() {
-                    let remote = Box::new(RemoteRpcReply {
-                        node: Arc::clone(node),
-                        from,
-                        shard,
-                        req_id,
-                        deadline: Instant::now() + rpc_deadline(deadline_ms),
-                        control_tx,
-                        global_permit,
-                        peer_permit,
-                    });
-                    match tx.try_send(ShardInput::Propose {
+                let remote = Box::new(RemoteRpcReply {
+                    node: Arc::clone(node),
+                    from,
+                    shard,
+                    req_id,
+                    deadline: Instant::now() + rpc_deadline(deadline_ms),
+                    control_tx,
+                    global_permit,
+                    peer_permit,
+                });
+                match tx.try_send(ShardInput::Propose {
+                    command: Command::OpaqueLog { namespace, payload },
+                    reply: ProposalReply::RemoteOpaque(remote),
+                }) {
+                    Err(mpsc::error::TrySendError::Full(ShardInput::Propose {
                         command: Command::OpaqueLog { namespace, payload },
                         reply: ProposalReply::RemoteOpaque(remote),
-                    }) {
-                        Err(mpsc::error::TrySendError::Full(ShardInput::Propose {
-                            command: Command::OpaqueLog { namespace, payload },
-                            reply: ProposalReply::RemoteOpaque(remote),
-                        })) => {
-                            let RemoteRpcReply {
-                                global_permit: gp,
-                                peer_permit: pp,
-                                ..
-                            } = *remote;
-                            let body = RpcBody::ProposeOpaque {
-                                namespace,
-                                payload,
-                                deadline_ms,
-                            };
-                            let node_ref = Arc::clone(node);
-                            tokio::spawn(async move {
-                                let _permits = (gp, pp);
-                                dispatch_rpc_task(&node_ref, from, req_id, shard, body).await;
-                            });
-                            return;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(ShardInput::Propose {
-                            reply: ProposalReply::RemoteOpaque(remote),
+                    })) => {
+                        let RemoteRpcReply {
+                            global_permit: gp,
+                            peer_permit: pp,
                             ..
-                        })) => {
-                            remote.deliver(RpcResult::Error {
-                                code: "unknown".into(),
-                                message: "shard stopped".into(),
-                            });
-                            return;
-                        }
-                        Ok(()) | Err(_) => return,
+                        } = *remote;
+                        let body = RpcBody::ProposeOpaque {
+                            namespace,
+                            payload,
+                            deadline_ms,
+                        };
+                        let node_ref = Arc::clone(node);
+                        tokio::spawn(async move {
+                            let _permits = (gp, pp);
+                            dispatch_rpc_task(&node_ref, from, req_id, shard, body).await;
+                        });
+                        return;
                     }
+                    Err(mpsc::error::TrySendError::Closed(ShardInput::Propose {
+                        reply: ProposalReply::RemoteOpaque(remote),
+                        ..
+                    })) => {
+                        remote.deliver(RpcResult::Error {
+                            code: "unknown".into(),
+                            message: "shard stopped".into(),
+                        });
+                        return;
+                    }
+                    Ok(()) | Err(_) => return,
                 }
             }
             let body = RpcBody::ProposeOpaque {
@@ -8431,6 +8921,8 @@ async fn handle_peer_frame(
     from: NodeId,
     peer_role: NodeRole,
     conn_id: u64,
+    peer_rpc_sem: &Arc<Semaphore>,
+    peer_control_tx: Option<&mpsc::Sender<WireFrame>>,
     frame: WireFrame,
 ) {
     // Any authenticated inbound frame proves `from` is alive on the wire: clear local suspicion/backoff.
@@ -8536,7 +9028,15 @@ async fn handle_peer_frame(
             req_id,
             shard,
             body,
-        } => spawn_rpc_handler(node, from, req_id, shard, body),
+        } => spawn_rpc_handler(
+            node,
+            from,
+            peer_rpc_sem,
+            peer_control_tx,
+            req_id,
+            shard,
+            body,
+        ),
         WireFrame::RpcResponse { req_id, result } => {
             // Strictly match `(authenticated_peer_id, conn_id, req_id)` to prevent cross-peer spoofing.
             let waiter = node
@@ -8731,9 +9231,8 @@ async fn handle_propose_rpc(
     };
     // Redirect forwarded non-reconfig writes to our known steady leader to prevent multi-voter duels,
     // but only when this node is itself an active voter (evicted voters must return `not_voter`).
-    let active_voters = node.membership.voters_for_shard(shard);
     if !cmd.is_reconfiguration()
-        && let Some(leader) = should_redirect_to_known_leader(node, shard, from, &active_voters)
+        && let Some(leader) = should_redirect_to_known_leader(node, shard, from)
     {
         return RpcResult::NotLeader {
             leader_hint: Some(leader),
@@ -8784,8 +9283,7 @@ async fn handle_read_chat_rpc(
     let Some(tx) = node.shard_tx(shard) else {
         return not_voter_rpc_error(node, shard);
     };
-    let active_voters = node.membership.voters_for_shard(shard);
-    if let Some(leader) = should_redirect_to_known_leader(node, shard, from, &active_voters) {
+    if let Some(leader) = should_redirect_to_known_leader(node, shard, from) {
         return RpcResult::NotLeader {
             leader_hint: Some(leader),
         };
@@ -9184,8 +9682,7 @@ async fn handle_follower_read_index_rpc(
     let Some(tx) = node.shard_tx(shard) else {
         return not_voter_rpc_error(node, shard);
     };
-    let active_voters = node.membership.voters_for_shard(shard);
-    if let Some(leader) = should_redirect_to_known_leader(node, shard, from, &active_voters) {
+    if let Some(leader) = should_redirect_to_known_leader(node, shard, from) {
         return RpcResult::NotLeader {
             leader_hint: Some(leader),
         };
@@ -9225,8 +9722,7 @@ async fn handle_propose_opaque_rpc(
     let Some(tx) = node.shard_tx(shard) else {
         return not_voter_rpc_error(node, shard);
     };
-    let active_voters = node.membership.voters_for_shard(shard);
-    if let Some(leader) = should_redirect_to_known_leader(node, shard, from, &active_voters) {
+    if let Some(leader) = should_redirect_to_known_leader(node, shard, from) {
         return RpcResult::NotLeader {
             leader_hint: Some(leader),
         };
@@ -9276,8 +9772,7 @@ async fn handle_query_opaque_rpc(
     let Some(tx) = node.shard_tx(shard) else {
         return not_voter_rpc_error(node, shard);
     };
-    let active_voters = node.membership.voters_for_shard(shard);
-    if let Some(leader) = should_redirect_to_known_leader(node, shard, from, &active_voters) {
+    if let Some(leader) = should_redirect_to_known_leader(node, shard, from) {
         return RpcResult::NotLeader {
             leader_hint: Some(leader),
         };

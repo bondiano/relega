@@ -197,6 +197,19 @@ impl Membership {
             .map_or_else(|| self.default_voters.clone(), |(_, v)| v.clone())
     }
 
+    /// Returns `true` when `node_id` is in the active voting group known for `shard`.
+    #[must_use]
+    pub fn is_voter_for_shard(&self, shard: usize, node_id: NodeId) -> bool {
+        let map = self
+            .shard_voters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match map.get(&shard) {
+            Some((_, voters)) => voters.contains(&node_id),
+            None => self.default_voters.contains(&node_id),
+        }
+    }
+
     /// Latest known monotonic `config_version` for `shard` (defaults to `1`).
     #[must_use]
     pub fn config_version_for_shard(&self, shard: usize) -> u64 {
