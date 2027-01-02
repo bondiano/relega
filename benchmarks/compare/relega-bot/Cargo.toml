@@ -10,7 +10,7 @@ publish = false
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 relega-axum = { path = "../../../crates/axum", features = ["telegram"] }
 relega-core = { path = "../../../crates/core", features = ["std", "telegram"] }
-relega-sqlite = { path = "../../../crates/sqlite" }
+relega-sqlite = { path = "../../../crates/sqlite", features = ["tokio"] }
 relega-storage = { path = "../../../crates/storage" }
 relega-telegram-client = { path = "../../../crates/telegram-client", features = ["std"] }
 relega-telegram-reqwest = { path = "../../../crates/telegram-reqwest" }

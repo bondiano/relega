@@ -11,8 +11,8 @@ use relega_core::messaging::DeliveryPolicy;
 use relega_core::router::{
     Command, Res, Router as BotRouter, Text, callback_prefix, command, text,
 };
-use relega_sqlite::SqliteDurableHost;
-use relega_storage::{AdmitOutcome, AdmitRequest, DurableError, SystemClock};
+use relega_sqlite::{AsyncSqliteDurableHost, GroupCommitConfig};
+use relega_storage::{AdmitOutcome, AdmitRequest, DurableError, DurableHost as _, SystemClock};
 use relega_telegram_client::model::{CallbackQuery, MaybeInaccessibleMessage, Update};
 use relega_telegram_client::requests::{AnswerCallbackQuery, SendMessage};
 use relega_telegram_client::{Client, ClientError, Execute};
@@ -37,7 +37,7 @@ impl Provides<Telegram> for Deps {
 }
 
 struct SqlitePollingIngress {
-    host: Arc<SqliteDurableHost<SystemClock>>,
+    host: Arc<AsyncSqliteDurableHost<SystemClock>>,
     stream: String,
 }
 
@@ -64,16 +64,20 @@ impl DurableIngress for SqlitePollingIngress {
                         })
                 })
                 .unwrap_or(0);
-            match self.host.admit(&AdmitRequest {
-                address: format!("tg:bench:{chat_id}"),
-                receipt_key: format!("tg:bench:{}", update.update_id),
-                codec: String::from("telegram/update/v1"),
-                payload,
-                policy: DeliveryPolicy::EffectivelyOnce,
-                source_id: Some(update.update_id),
-                source_stream: Some(self.stream.clone()),
-                inbox_capacity: 512,
-            }) {
+            match self
+                .host
+                .admit(&AdmitRequest {
+                    address: format!("tg:bench:{chat_id}"),
+                    receipt_key: format!("tg:bench:{}", update.update_id),
+                    codec: String::from("telegram/update/v1"),
+                    payload,
+                    policy: DeliveryPolicy::EffectivelyOnce,
+                    source_id: Some(update.update_id),
+                    source_stream: Some(self.stream.clone()),
+                    inbox_capacity: 512,
+                })
+                .await
+            {
                 Ok(AdmitOutcome::Accepted { .. }) => Ok(IngressAdmission::Accepted),
                 Ok(AdmitOutcome::Duplicate { .. }) => Ok(IngressAdmission::Duplicate),
                 Err(DurableError::InboxFull) => Ok(IngressAdmission::Full),
@@ -86,6 +90,7 @@ impl DurableIngress for SqlitePollingIngress {
         Box::pin(async move {
             self.host
                 .confirm_source_offset(&self.stream, next_offset)
+                .await
                 .map_err(|e| e.to_string())
         })
     }
@@ -226,7 +231,10 @@ where
                     env::temp_dir().join(format!("relega-bench-polling-{}.db", std::process::id()))
                 });
             let _ = std::fs::remove_file(&db_path);
-            let host = Arc::new(SqliteDurableHost::open(&db_path)?);
+            let host = Arc::new(AsyncSqliteDurableHost::open_with_config(
+                &db_path,
+                GroupCommitConfig::new().with_max_batch(64),
+            )?);
             let ingress = SqlitePollingIngress {
                 host,
                 stream: String::from("bench:polling"),

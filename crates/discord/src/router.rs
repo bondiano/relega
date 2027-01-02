@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -60,6 +61,7 @@ pub enum RouteOutcome {
 /// matching a specific `custom_id` and user.
 #[derive(Default)]
 pub struct WaitRegistry {
+    active_waiters: AtomicUsize,
     waiters: Mutex<HashMap<(String, UserId), oneshot::Sender<InteractionEnvelope>>>,
 }
 
@@ -77,23 +79,57 @@ impl WaitRegistry {
         user_id: UserId,
         limit: Duration,
     ) -> Option<InteractionEnvelope> {
+        struct WaitCleanup<'a> {
+            registry: &'a WaitRegistry,
+            key: (String, UserId),
+            armed: bool,
+        }
+        impl Drop for WaitCleanup<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut guard = self.registry.waiters.lock();
+                    guard.remove(&self.key);
+                    self.registry
+                        .active_waiters
+                        .store(guard.len(), Ordering::Release);
+                }
+            }
+        }
+
         let key = (custom_id.into(), user_id);
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().insert(key.clone(), tx);
+        {
+            let mut guard = self.waiters.lock();
+            guard.insert(key.clone(), tx);
+            self.active_waiters.store(guard.len(), Ordering::Release);
+        }
+        let mut cleanup = WaitCleanup {
+            registry: self,
+            key,
+            armed: true,
+        };
         if let Ok(Ok(env)) = timeout(limit, rx).await {
+            cleanup.armed = false;
             Some(env)
         } else {
-            self.waiters.lock().remove(&key);
             None
         }
     }
 
     fn try_fulfill(&self, env: &InteractionEnvelope) -> bool {
+        if self.active_waiters.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let Some(cid) = env.custom_id() else {
             return false;
         };
         let key = (cid.to_owned(), env.user_id);
-        let sender = self.waiters.lock().remove(&key);
+        let sender = {
+            let mut guard = self.waiters.lock();
+            let removed = guard.remove(&key);
+            self.active_waiters.store(guard.len(), Ordering::Release);
+            removed
+        };
         if let Some(tx) = sender {
             return tx.send(env.clone()).is_ok();
         }
@@ -101,28 +137,8 @@ impl WaitRegistry {
     }
 }
 
-struct SlashEntry<T: Transport> {
-    names: Vec<String>,
-    handler: InteractionHandler<T>,
-}
-
-struct ContextEntry<T: Transport> {
-    keys: Vec<(u8, String)>,
-    handler: InteractionHandler<T>,
-}
-
 struct ComponentEntry<T: Transport> {
     matcher: Arc<dyn Fn(&str) -> bool + Send + Sync>,
-    handler: InteractionHandler<T>,
-}
-
-struct ModalEntry<T: Transport> {
-    custom_id: &'static str,
-    handler: InteractionHandler<T>,
-}
-
-struct AutocompleteEntry<T: Transport> {
-    command_name: String,
     handler: InteractionHandler<T>,
 }
 
@@ -133,11 +149,15 @@ pub struct DiscordRouter<T: Transport + 'static> {
     auto_defer_after: Option<Duration>,
     auto_defer_ephemeral: bool,
     command_specs: Vec<SlashCommandSpec>,
-    slash_handlers: Vec<SlashEntry<T>>,
-    context_handlers: Vec<ContextEntry<T>>,
+    slash_handlers: Vec<InteractionHandler<T>>,
+    slash_index: HashMap<String, usize>,
+    context_handlers: Vec<InteractionHandler<T>>,
+    context_index: HashMap<u8, HashMap<String, usize>>,
     component_handlers: Vec<ComponentEntry<T>>,
-    modal_handlers: Vec<ModalEntry<T>>,
-    autocomplete_handlers: Vec<AutocompleteEntry<T>>,
+    modal_handlers: Vec<InteractionHandler<T>>,
+    modal_index: HashMap<&'static str, usize>,
+    autocomplete_handlers: Vec<InteractionHandler<T>>,
+    autocomplete_index: HashMap<String, usize>,
     dispatch_handlers: Vec<(GatewayDispatchKind, DispatchHandler<T>)>,
     entitlements: Arc<EntitlementCache>,
     ack_metrics: Arc<InteractionAckMetrics>,
@@ -161,10 +181,14 @@ impl<T: Transport + 'static> DiscordRouter<T> {
             auto_defer_ephemeral: false,
             command_specs: Vec::new(),
             slash_handlers: Vec::new(),
+            slash_index: HashMap::new(),
             context_handlers: Vec::new(),
+            context_index: HashMap::new(),
             component_handlers: Vec::new(),
             modal_handlers: Vec::new(),
+            modal_index: HashMap::new(),
             autocomplete_handlers: Vec::new(),
+            autocomplete_index: HashMap::new(),
             dispatch_handlers: Vec::new(),
             entitlements: Arc::new(EntitlementCache::new()),
             ack_metrics: Arc::new(InteractionAckMetrics::new()),
@@ -244,23 +268,24 @@ impl<T: Transport + 'static> DiscordRouter<T> {
         let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
         self.command_specs.extend(specs);
         let handler = Arc::new(handler);
-        self.slash_handlers.push(SlashEntry {
-            names,
-            handler: Arc::new(move |ctx| {
-                let h = Arc::clone(&handler);
-                Box::pin(async move {
-                    let name = ctx.interaction().command_name().unwrap_or("");
-                    let resolved = ctx.interaction().data.get("resolved");
-                    match C::parse_interaction(name, ctx.interaction().options(), resolved) {
-                        Ok(cmd) => h(ctx, cmd).await,
-                        Err(err) => {
-                            let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
-                            Ok(())
-                        }
+        let idx = self.slash_handlers.len();
+        for name in names {
+            self.slash_index.entry(name).or_insert(idx);
+        }
+        self.slash_handlers.push(Arc::new(move |ctx| {
+            let h = Arc::clone(&handler);
+            Box::pin(async move {
+                let name = ctx.interaction().command_name().unwrap_or("");
+                let resolved = ctx.interaction().data.get("resolved");
+                match C::parse_interaction(name, ctx.interaction().options(), resolved) {
+                    Ok(cmd) => h(ctx, cmd).await,
+                    Err(err) => {
+                        let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
+                        Ok(())
                     }
-                })
-            }),
-        });
+                }
+            })
+        }));
         self
     }
 
@@ -297,23 +322,24 @@ impl<T: Transport + 'static> DiscordRouter<T> {
 
         // 1. Slash command dispatch path.
         let slash_handler = Arc::clone(&handler);
-        self.slash_handlers.push(SlashEntry {
-            names,
-            handler: Arc::new(move |ctx| {
-                let h = Arc::clone(&slash_handler);
-                Box::pin(async move {
-                    let name = ctx.interaction().command_name().unwrap_or("");
-                    let resolved = ctx.interaction().data.get("resolved");
-                    match C::parse_interaction(name, ctx.interaction().options(), resolved) {
-                        Ok(cmd) => h(Arc::new(HybridCtx::from_slash(ctx)), cmd).await,
-                        Err(err) => {
-                            let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
-                            Ok(())
-                        }
+        let idx = self.slash_handlers.len();
+        for name in names {
+            self.slash_index.entry(name).or_insert(idx);
+        }
+        self.slash_handlers.push(Arc::new(move |ctx| {
+            let h = Arc::clone(&slash_handler);
+            Box::pin(async move {
+                let name = ctx.interaction().command_name().unwrap_or("");
+                let resolved = ctx.interaction().data.get("resolved");
+                match C::parse_interaction(name, ctx.interaction().options(), resolved) {
+                    Ok(cmd) => h(Arc::new(HybridCtx::from_slash(ctx)), cmd).await,
+                    Err(err) => {
+                        let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
+                        Ok(())
                     }
-                })
-            }),
-        });
+                }
+            })
+        }));
 
         // 2. Text prefix command dispatch path (`MESSAGE_CREATE`).
         self.inferred_intents |= GatewayIntents::GUILD_MESSAGES
@@ -392,27 +418,28 @@ impl<T: Transport + 'static> DiscordRouter<T> {
         self.command_specs.extend(specs);
         let on_denied = Arc::new(on_denied);
         let handler = Arc::new(handler);
-        self.slash_handlers.push(SlashEntry {
-            names,
-            handler: Arc::new(move |ctx| {
-                let on_denied = Arc::clone(&on_denied);
-                let h = Arc::clone(&handler);
-                Box::pin(async move {
-                    let name = ctx.interaction().command_name().unwrap_or("");
-                    let resolved = ctx.interaction().data.get("resolved");
-                    match C::parse_interaction(name, ctx.interaction().options(), resolved) {
-                        Ok(cmd) => match ctx.require_entitlement::<S>() {
-                            Ok(grant) => h(ctx, cmd, grant).await,
-                            Err(missing) => on_denied(ctx, cmd, missing).await,
-                        },
-                        Err(err) => {
-                            let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
-                            Ok(())
-                        }
+        let idx = self.slash_handlers.len();
+        for name in names {
+            self.slash_index.entry(name).or_insert(idx);
+        }
+        self.slash_handlers.push(Arc::new(move |ctx| {
+            let on_denied = Arc::clone(&on_denied);
+            let h = Arc::clone(&handler);
+            Box::pin(async move {
+                let name = ctx.interaction().command_name().unwrap_or("");
+                let resolved = ctx.interaction().data.get("resolved");
+                match C::parse_interaction(name, ctx.interaction().options(), resolved) {
+                    Ok(cmd) => match ctx.require_entitlement::<S>() {
+                        Ok(grant) => h(ctx, cmd, grant).await,
+                        Err(missing) => on_denied(ctx, cmd, missing).await,
+                    },
+                    Err(err) => {
+                        let _ = ctx.reply_ephemeral(format!("Invalid command: {err}")).await;
+                        Ok(())
                     }
-                })
-            }),
-        });
+                }
+            })
+        }));
         self
     }
 
@@ -431,23 +458,28 @@ impl<T: Transport + 'static> DiscordRouter<T> {
             .collect();
         self.command_specs.extend(specs);
         let handler = Arc::new(handler);
-        self.context_handlers.push(ContextEntry {
-            keys,
-            handler: Arc::new(move |ctx| {
-                let h = Arc::clone(&handler);
-                Box::pin(async move {
-                    let kind = ctx.interaction().command_type();
-                    let name = ctx.interaction().command_name().unwrap_or("");
-                    let Some(target) = ctx.interaction().target_id() else {
-                        return Ok(());
-                    };
-                    match C::parse_context(kind, name, target) {
-                        Ok(cmd) => h(ctx, cmd).await,
-                        Err(_) => Ok(()),
-                    }
-                })
-            }),
-        });
+        let idx = self.context_handlers.len();
+        for (kind, name) in keys {
+            self.context_index
+                .entry(kind)
+                .or_default()
+                .entry(name)
+                .or_insert(idx);
+        }
+        self.context_handlers.push(Arc::new(move |ctx| {
+            let h = Arc::clone(&handler);
+            Box::pin(async move {
+                let kind = ctx.interaction().command_type();
+                let name = ctx.interaction().command_name().unwrap_or("");
+                let Some(target) = ctx.interaction().target_id() else {
+                    return Ok(());
+                };
+                match C::parse_context(kind, name, target) {
+                    Ok(cmd) => h(ctx, cmd).await,
+                    Err(_) => Ok(()),
+                }
+            })
+        }));
         self
     }
 
@@ -488,21 +520,20 @@ impl<T: Transport + 'static> DiscordRouter<T> {
         Fut: Future<Output = Result<(), CtxError<T::Error>>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.modal_handlers.push(ModalEntry {
-            custom_id: M::CUSTOM_ID,
-            handler: Arc::new(move |ctx| {
-                let h = Arc::clone(&handler);
-                Box::pin(async move {
-                    match M::from_modal_submit(ctx.interaction().modal_components()) {
-                        Ok(parsed) => h(ctx, parsed).await,
-                        Err(err) => {
-                            let _ = ctx.reply_ephemeral(format!("Invalid form: {err}")).await;
-                            Ok(())
-                        }
+        let idx = self.modal_handlers.len();
+        self.modal_index.entry(M::CUSTOM_ID).or_insert(idx);
+        self.modal_handlers.push(Arc::new(move |ctx| {
+            let h = Arc::clone(&handler);
+            Box::pin(async move {
+                match M::from_modal_submit(ctx.interaction().modal_components()) {
+                    Ok(parsed) => h(ctx, parsed).await,
+                    Err(err) => {
+                        let _ = ctx.reply_ephemeral(format!("Invalid form: {err}")).await;
+                        Ok(())
                     }
-                })
-            }),
-        });
+                }
+            })
+        }));
         self
     }
 
@@ -514,23 +545,23 @@ impl<T: Transport + 'static> DiscordRouter<T> {
         Fut: Future<Output = Result<(), CtxError<T::Error>>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.autocomplete_handlers.push(AutocompleteEntry {
-            command_name: command_name.into(),
-            handler: Arc::new(move |ctx| {
-                let h = Arc::clone(&handler);
-                Box::pin(async move {
-                    let focused = ctx
-                        .interaction()
-                        .focused_autocomplete_option()
-                        .map(|(opt, val)| (opt.to_owned(), val));
-                    if let Some((opt, val)) = focused {
-                        h(ctx, opt, val).await
-                    } else {
-                        Ok(())
-                    }
-                })
-            }),
-        });
+        let command_name = command_name.into();
+        let idx = self.autocomplete_handlers.len();
+        self.autocomplete_index.entry(command_name).or_insert(idx);
+        self.autocomplete_handlers.push(Arc::new(move |ctx| {
+            let h = Arc::clone(&handler);
+            Box::pin(async move {
+                let focused = ctx
+                    .interaction()
+                    .focused_autocomplete_option()
+                    .map(|(opt, val)| (opt.to_owned(), val));
+                if let Some((opt, val)) = focused {
+                    h(ctx, opt, val).await
+                } else {
+                    Ok(())
+                }
+            })
+        }));
         self
     }
 
@@ -746,15 +777,11 @@ impl<T: Transport + 'static> DiscordRouter<T> {
                 let name = env.command_name()?;
                 let cmd_type = env.command_type();
                 if cmd_type == 1 {
-                    self.slash_handlers
-                        .iter()
-                        .find(|e| e.names.iter().any(|n| n == name))
-                        .map(|e| Arc::clone(&e.handler))
+                    let &idx = self.slash_index.get(name)?;
+                    self.slash_handlers.get(idx).map(Arc::clone)
                 } else {
-                    self.context_handlers
-                        .iter()
-                        .find(|e| e.keys.iter().any(|(k, n)| *k == cmd_type && n == name))
-                        .map(|e| Arc::clone(&e.handler))
+                    let &idx = self.context_index.get(&cmd_type)?.get(name)?;
+                    self.context_handlers.get(idx).map(Arc::clone)
                 }
             }
             InteractionKind::MessageComponent => {
@@ -766,17 +793,13 @@ impl<T: Transport + 'static> DiscordRouter<T> {
             }
             InteractionKind::ModalSubmit => {
                 let cid = env.custom_id()?;
-                self.modal_handlers
-                    .iter()
-                    .find(|e| e.custom_id == cid)
-                    .map(|e| Arc::clone(&e.handler))
+                let &idx = self.modal_index.get(cid)?;
+                self.modal_handlers.get(idx).map(Arc::clone)
             }
             InteractionKind::ApplicationCommandAutocomplete => {
                 let name = env.command_name()?;
-                self.autocomplete_handlers
-                    .iter()
-                    .find(|e| e.command_name == name)
-                    .map(|e| Arc::clone(&e.handler))
+                let &idx = self.autocomplete_index.get(name)?;
+                self.autocomplete_handlers.get(idx).map(Arc::clone)
             }
             InteractionKind::Ping => None,
         }
