@@ -539,3 +539,194 @@ fn minimal_inline_echo_bot_infers_all_router_types_with_polling() {
         );
     let _app = polling("123456:TEST_TOKEN", router).expect("valid token builds PollingApp");
 }
+
+#[derive(BotCommands, Debug, Clone, PartialEq, Eq)]
+enum OrderCmd {
+    /// Open an order confirmation card
+    Order(u64),
+}
+
+#[derive(CallbackData, Debug, Clone, PartialEq, Eq)]
+#[callback(prefix = "ord")]
+enum OrderAction {
+    Confirm(u64, u32),
+    Cancel(u64, u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OrderStatus {
+    #[default]
+    None,
+    Pending,
+    Confirmed,
+    Cancelled,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct OrderWorkflowState {
+    owner_id: i64,
+    order_id: u64,
+    version: u32,
+    status: OrderStatus,
+    mutations: usize,
+}
+
+impl OrderWorkflowState {
+    fn render_card_text(&self) -> String {
+        let label = match self.status {
+            OrderStatus::None => "None",
+            OrderStatus::Pending => "Pending",
+            OrderStatus::Confirmed => "Confirmed",
+            OrderStatus::Cancelled => "Cancelled",
+        };
+        format!("Order #{} (v{}): {label}", self.order_id, self.version)
+    }
+
+    fn build_keyboard(&self) -> Result<Option<InlineKeyboardMarkup>, BotError> {
+        if self.status != OrderStatus::Pending {
+            return Ok(None);
+        }
+        let kb = InlineKeyboard::builder()
+            .callback_data(
+                "Confirm",
+                &OrderAction::Confirm(self.order_id, self.version),
+            )
+            .callback_data("Cancel", &OrderAction::Cancel(self.order_id, self.version))
+            .build()?;
+        Ok(Some(kb))
+    }
+}
+
+/// Stage 2 T02: native Telegram order workflow combining `BotCommands`, `CallbackData`,
+/// `InlineKeyboard`, and version/recipient checks guarding against double-clicks, foreign
+/// users, and stale buttons (offering the up-to-date card on stale clicks).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end T02 order workflow testing creation, foreign user refusal, confirmation, double-click, and stale button recovery"
+)]
+fn t02_native_order_workflow_guards_double_click_foreign_user_and_stale_card_version() {
+    let (client, calls) = mock::interactive_client();
+
+    let router = Router::<OrderWorkflowState, BotError, MockClient>::new()
+        .on(
+            bot_commands::<OrderCmd>(),
+            |cmd: OrderCmd, ctx: Ctx<MockClient>, State(mut st): State<OrderWorkflowState>| async move {
+                let OrderCmd::Order(order_id) = cmd;
+                st.owner_id = ctx.sender_id().unwrap_or_default();
+                st.order_id = order_id;
+                st.version = st.version.saturating_add(1);
+                st.status = OrderStatus::Pending;
+                let mut send = ctx.answer(st.render_card_text());
+                if let Some(kb) = st.build_keyboard()? {
+                    send = send.keyboard(kb);
+                }
+                send.await?;
+                Ok(Change::Set(st))
+            },
+        )
+        .on(
+            callback_data::<OrderAction>(),
+            |cb: Callback<OrderAction>,
+             ctx: Ctx<MockClient>,
+             State(mut st): State<OrderWorkflowState>| async move {
+                let (target_order, btn_version, next_status) = match cb.data {
+                    OrderAction::Confirm(id, ver) => (id, ver, OrderStatus::Confirmed),
+                    OrderAction::Cancel(id, ver) => (id, ver, OrderStatus::Cancelled),
+                };
+
+                // 1. Recipient guard: foreign users cannot mutate another user's order card.
+                if ctx.sender_id() != Some(st.owner_id) {
+                    ctx.answer_alert("Forbidden: only the order owner may update this order")
+                        .await?;
+                    return Ok(Change::Handled);
+                }
+
+                // 2. Version/status guard: stale button or double-click makes 0 changes and
+                //    offers the up-to-date card.
+                if target_order != st.order_id
+                    || btn_version != st.version
+                    || st.status != OrderStatus::Pending
+                {
+                    ctx.answer_alert("Outdated card; sending current order status")
+                        .await?;
+                    let mut send = ctx.answer(format!("Current card — {}", st.render_card_text()));
+                    if let Some(kb) = st.build_keyboard()? {
+                        send = send.keyboard(kb);
+                    }
+                    send.await?;
+                    return Ok(Change::Handled);
+                }
+
+                // 3. Valid transition: advance card version so old buttons become stale.
+                st.status = next_status;
+                st.version = st.version.saturating_add(1);
+                st.mutations = st.mutations.saturating_add(1);
+                ctx.edit_text(st.render_card_text()).await?;
+                ctx.answer_toast("Order updated").await?;
+                Ok(Change::Set(st))
+            },
+        );
+
+    let bot = Bot::new(client).plugin(router);
+
+    let _ = conversation::<OrderWorkflowState>()
+        .session_key(by_chat)
+        .in_chat(500, "supergroup")
+        // Owner (user 100) opens order #42 at v1.
+        .as_user(100)
+        .send("/order 42")
+        .expect_call::<SendMessage>(|req| {
+            assert_eq!(req.text, "Order #42 (v1): Pending");
+            assert!(req.reply_markup.is_some());
+        })
+        // Foreign user (user 999) clicks Confirm(42, v1) -> denied, 0 mutations.
+        .as_user(999)
+        .send_callback("ord:confirm:42:1")
+        .expect_call::<AnswerCallbackQuery>(|req| {
+            assert_eq!(req.show_alert, Some(true));
+            assert!(
+                req.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Forbidden"))
+            );
+        })
+        .expect_state(|st| st.status == OrderStatus::Pending && st.mutations == 0 && st.version == 1)
+        // Owner clicks Confirm(42, v1) -> single mutation to Confirmed (v2).
+        .as_user(100)
+        .send_callback("ord:confirm:42:1")
+        .expect_call::<EditMessageText>(|req| {
+            assert_eq!(req.text.as_deref(), Some("Order #42 (v2): Confirmed"));
+        })
+        .expect_call::<AnswerCallbackQuery>(|req| {
+            assert_eq!(req.text.as_deref(), Some("Order updated"));
+        })
+        .expect_state(|st| {
+            st.status == OrderStatus::Confirmed && st.mutations == 1 && st.version == 2
+        })
+        // Double-click Confirm(42, v1) -> rejected as stale, offers current card, still 1 mutation.
+        .as_user(100)
+        .send_callback("ord:confirm:42:1")
+        .expect_call::<AnswerCallbackQuery>(|req| {
+            assert_eq!(req.show_alert, Some(true));
+        })
+        .expect_call::<SendMessage>(|req| {
+            assert_eq!(req.text, "Current card — Order #42 (v2): Confirmed");
+        })
+        .expect_state(|st| {
+            st.status == OrderStatus::Confirmed && st.mutations == 1 && st.version == 2
+        })
+        // Stale Cancel(42, v1) -> rejected as stale, offers current card, order remains Confirmed.
+        .as_user(100)
+        .send_callback("ord:cancel:42:1")
+        .expect_call::<AnswerCallbackQuery>(|req| {
+            assert_eq!(req.show_alert, Some(true));
+        })
+        .expect_call::<SendMessage>(|req| {
+            assert_eq!(req.text, "Current card — Order #42 (v2): Confirmed");
+        })
+        .expect_state(|st| {
+            st.status == OrderStatus::Confirmed && st.mutations == 1 && st.version == 2
+        })
+        .run_with(&bot, OrderWorkflowState::default, &calls);
+}

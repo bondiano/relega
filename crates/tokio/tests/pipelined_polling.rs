@@ -10,13 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use relega_core::bot::{Bot, Change, Context, Plugin, Program};
+use relega_core::messaging::DeliveryPolicy;
+use relega_storage::{
+    AdmitOutcome, AdmitRequest, DurableError, EffectStatus, MemoryDurableHost, OutboxSpec,
+    ReconcileAction, TurnCommit, TurnCommitKind,
+};
 use relega_telegram_client::Execute;
 use relega_telegram_client::model::Update;
 use relega_telegram_client::requests::GetUpdates;
 use relega_testing::factory::Factory;
 use relega_tokio::{
-    ConfigError, DurableIngress, IngressAdmission, IngressFuture, PollError, Polling,
-    PollingAckMode, Registry, Retry, Status, by_chat,
+    AckBoundary, ConfigError, DurableIngress, IngressAdmission, IngressFuture, PollError, Polling,
+    PollingAckMode, Registry, Retry, SecretToken, Status, WebhookConfig, WebhookHandle,
+    WebhookIngress, by_chat,
 };
 use tokio::pin;
 use tokio::sync::{Notify, mpsc};
@@ -1040,4 +1046,278 @@ async fn durable_pipelined_mailbox_backpressure_and_cluster_ingress() {
 
     cluster_running.stop();
     cluster_running.wait().await.expect("cluster stop");
+}
+
+impl WebhookIngress for MemoryDurableIngress {
+    fn admit_webhook<'a>(
+        &'a self,
+        update: &'a Update,
+        has_ram_capacity: bool,
+    ) -> IngressFuture<'a, Result<IngressAdmission, String>> {
+        let store = self.clone();
+        let id = update.update_id;
+        Box::pin(async move {
+            let mut receipts = store.receipts.lock().expect("receipts");
+            if receipts.contains(&id) {
+                return Ok(IngressAdmission::Duplicate);
+            }
+            if !has_ram_capacity {
+                return Err(String::from("ram queue saturated"));
+            }
+            receipts.insert(id);
+            store.admit_calls.lock().expect("admit_calls").push(id);
+            Ok(IngressAdmission::Accepted)
+        })
+    }
+}
+
+/// Stage 2 T03: verifies Telegram restart behavior across polling (`OnCompleteBarrier`,
+/// `InMemoryPipelined`, `DurablePipelined`), webhook (`AckBoundary::InMemory`,
+/// `AckBoundary::Logged`), and ambiguous outbound send recovery (`EffectStatus::Unknown`).
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end T03 restart matrix covering intake stop, durable commit stop, in-memory loss boundary, webhook Logged vs InMemory, and ambiguous send blocking"
+)]
+async fn t03_telegram_restart_matrix_webhook_polling_and_ambiguous_send_recovery() {
+    // 1. Polling `OnCompleteBarrier`: stop after intake before handler finishes -> offset does NOT
+    //    advance past the unfinished update, so Telegram redelivers it after restart.
+    {
+        let (ctrl1, mut started1) = TurnController::with_started_channel();
+        ctrl1.gate(401);
+        let actors1 = Registry::new(
+            Bot::new(()).plugin(GatedPlugin {
+                ctrl: ctrl1.clone(),
+            }),
+            || (),
+        )
+        .session_key(by_chat)
+        .start()
+        .expect("actors1");
+        let (feed1, _polls1) = ScriptedFeed::new([vec![msg(1, 400), msg(2, 401)]]);
+        let mut running1 = Polling::from_updates(feed1, actors1, |_| Retry::Stop)
+            .offset(400)
+            .ack_mode(PollingAckMode::OnCompleteBarrier)
+            .start()
+            .expect("poller1");
+        let mut seen = HashSet::new();
+        seen.insert(recv_item(&mut started1).await);
+        seen.insert(recv_item(&mut started1).await);
+        assert_eq!(seen, HashSet::from([400, 401]));
+        let mut p1 = running1.subscribe();
+        timeout(LIMIT, p1.wait_for(|p| p.completed_offset == 401))
+            .await
+            .expect("400 completed")
+            .expect("watch");
+        // Simulated crash before 401 finishes: completed_offset stays at 401 (next offset = 401).
+        let resume_offset = running1.completed_offset();
+        assert_eq!(resume_offset, 401);
+        ctrl1.release(401);
+        running1.stop();
+        running1.wait().await.expect("stop1");
+
+        // Restart from `resume_offset` = 401: update 401 is re-fetched and completes cleanly.
+        let ctrl2 = TurnController::default();
+        let actors2 = Registry::new(
+            Bot::new(()).plugin(GatedPlugin {
+                ctrl: ctrl2.clone(),
+            }),
+            || (),
+        )
+        .session_key(by_chat)
+        .start()
+        .expect("actors2");
+        let (feed2, mut polls2) = ScriptedFeed::new([vec![msg(2, 401)]]);
+        let mut running2 = Polling::from_updates(feed2, actors2, |_| Retry::Stop)
+            .offset(resume_offset)
+            .ack_mode(PollingAckMode::OnCompleteBarrier)
+            .start()
+            .expect("poller2");
+        assert_eq!(recv_item(&mut polls2).await.request.offset, Some(401));
+        let mut p2 = running2.subscribe();
+        timeout(LIMIT, p2.wait_for(|p| p.completed_offset == 402))
+            .await
+            .expect("401 completed after restart")
+            .expect("watch");
+        assert_eq!(ctrl2.finished_ids(), vec![401]);
+        running2.stop();
+        running2.wait().await.expect("stop2");
+    }
+
+    // 2. Explicit in-memory loss boundary (`PollingAckMode::InMemoryPipelined` + `AckBoundary::InMemory`):
+    //    advances fetch offset / returns HTTP 200 BEFORE handler completion, so a crash mid-flight
+    //    loses unpersisted in-memory state (bounded to `in_flight` turns).
+    {
+        let (ctrl_mem, mut started_mem) = TurnController::with_started_channel();
+        ctrl_mem.gate(450);
+        let actors_mem = Registry::new(
+            Bot::new(()).plugin(GatedPlugin {
+                ctrl: ctrl_mem.clone(),
+            }),
+            || (),
+        )
+        .session_key(by_chat)
+        .start()
+        .expect("actors_mem");
+        let (feed_mem, mut polls_mem) = ScriptedFeed::new([vec![msg(1, 450)], vec![]]);
+        let mut run_mem = Polling::from_updates(feed_mem, actors_mem, |_| Retry::Stop)
+            .offset(450)
+            .ack_mode(PollingAckMode::InMemoryPipelined { max_in_flight: 2 })
+            .start()
+            .expect("poller_mem");
+        assert_eq!(recv_item(&mut started_mem).await, 450);
+        let first_poll = recv_item(&mut polls_mem).await;
+        let second_poll = recv_item(&mut polls_mem).await;
+        assert_eq!(first_poll.request.offset, Some(450));
+        // Second poll already acknowledges offset 451 to Telegram while 450 is still in RAM!
+        assert_eq!(second_poll.request.offset, Some(451));
+        assert_eq!(run_mem.in_flight(), 1);
+        assert!(ctrl_mem.finished_ids().is_empty());
+        ctrl_mem.release(450);
+        run_mem.stop();
+        run_mem.wait().await.expect("stop mem");
+    }
+
+    // 3. Webhook `AckBoundary::Logged` restart durability vs `AckBoundary::InMemory`:
+    //    durably logged update 601 returns 200 OK, survives restart in durable store, and
+    //    redelivery after restart deduplicates cleanly without double execution.
+    {
+        let durable_ingress = MemoryDurableIngress::default();
+        let ctrl1 = TurnController::default();
+        let actors1 = Registry::new(
+            Bot::new(()).plugin(GatedPlugin {
+                ctrl: ctrl1.clone(),
+            }),
+            || (),
+        )
+        .session_key(by_chat)
+        .start()
+        .expect("wh actors1");
+        let cfg1 = WebhookConfig::new("https://bot.example", "/webhook")
+            .secret_token(SecretToken::try_new("t03-secret-token").expect("secret"))
+            .durable_ingress(durable_ingress.clone());
+        let handle1 = WebhookHandle::new(actors1, cfg1).expect("webhook handle1");
+
+        let body_601 = serde_json::to_vec(&msg(9, 601)).expect("json");
+        let resp1 = handle1.handle_body(&body_601).await;
+        assert_eq!(resp1.status, 200);
+        assert!(durable_ingress.receipts_snapshot().contains(&601));
+
+        // Process restarts with a brand-new WebhookHandle backed by the same durable log:
+        // update 601 is discovered in durable receipts and NOT re-executed on Telegram retry.
+        let ctrl2 = TurnController::default();
+        let actors2 = Registry::new(
+            Bot::new(()).plugin(GatedPlugin {
+                ctrl: ctrl2.clone(),
+            }),
+            || (),
+        )
+        .session_key(by_chat)
+        .start()
+        .expect("wh actors2");
+        let cfg2 = WebhookConfig::new("https://bot.example", "/webhook")
+            .secret_token(SecretToken::try_new("t03-secret-token").expect("secret"))
+            .durable_ingress(durable_ingress.clone());
+        let handle2 = WebhookHandle::new(actors2, cfg2).expect("webhook handle2");
+
+        let dup_resp = handle2.handle_body(&body_601).await;
+        assert_eq!(dup_resp.status, 200);
+        for _ in 0..8 {
+            yield_now().await;
+        }
+        assert!(
+            ctrl2.finished_ids().is_empty(),
+            "durably committed webhook update 601 must not re-execute after restart"
+        );
+
+        // Fresh update 602 after restart executes normally.
+        let body_602 = serde_json::to_vec(&msg(9, 602)).expect("json");
+        let resp_602 = handle2.handle_body(&body_602).await;
+        assert_eq!(resp_602.status, 200);
+        assert!(durable_ingress.receipts_snapshot().contains(&602));
+
+        // InMemory webhook returns 200 immediately without durable receipt log.
+        let actors_mem = Registry::new(Bot::new(()).plugin(GatedPlugin { ctrl: ctrl2 }), || ())
+            .session_key(by_chat)
+            .start()
+            .expect("wh actors_mem");
+        let cfg_mem = WebhookConfig::new("https://bot.example", "/webhook-mem")
+            .secret_token(SecretToken::try_new("t03-secret-token").expect("secret"))
+            .ack_boundary(AckBoundary::InMemory {
+                allow_webhook_reply: false,
+            });
+        let handle_mem = WebhookHandle::new(actors_mem, cfg_mem).expect("mem webhook");
+        assert_eq!(handle_mem.handle_body(&body_601).await.status, 200);
+    }
+
+    // 4. Ambiguous outbound send (lost HTTP response / crash mid-send): non-idempotent Telegram
+    //    `sendMessage` transitions to `EffectStatus::Unknown` and is NEVER blindly retried after
+    //    restart until explicit operator reconciliation.
+    {
+        let host = MemoryDurableHost::default();
+        let addr = "tg:chat:777";
+        let _ = host.claim_owner(addr, "worker-1", 1).expect("claim1");
+        let admit = host
+            .admit(&AdmitRequest {
+                address: String::from(addr),
+                receipt_key: String::from("tg:bot:701"),
+                codec: String::from("json"),
+                payload: b"{\"update_id\":701}".to_vec(),
+                policy: DeliveryPolicy::EffectivelyOnce,
+                source_id: Some(701),
+                source_stream: Some(String::from("tg:updates")),
+                inbox_capacity: 16,
+            })
+            .expect("admit");
+        let AdmitOutcome::Accepted { seq, .. } = admit else {
+            panic!("expected accepted admission");
+        };
+        let _ = host
+            .complete_turn(TurnCommit {
+                address: String::from(addr),
+                expected_seq: seq,
+                expected_revision: 0,
+                owner_id: String::from("worker-1"),
+                owner_epoch: 1,
+                kind: TurnCommitKind::Commit {
+                    schema_version: 1,
+                    next_snapshot: b"{\"order\":\"confirmed\"}".to_vec(),
+                    cached_reply: None,
+                    operation_key: None,
+                    facts: Vec::new(),
+                    effects: vec![OutboxSpec {
+                        target: String::from("telegram:sendMessage"),
+                        payload: b"Order #42 confirmed".to_vec(),
+                        idempotent: false,
+                    }],
+                },
+                receipt_ttl: None,
+            })
+            .expect("commit turn");
+
+        // Worker 1 claims the non-idempotent sendMessage and crashes before HTTP receipt returns.
+        let claimed = host
+            .claim_next_effect(addr, "worker-1", 1)
+            .expect("claim effect")
+            .expect("pending effect");
+
+        // Process restarts as Worker 2 (epoch 2): attempting to claim MUST fail with
+        // `BlockedByUnknown` and MUST NOT blindly re-send the ambiguous message!
+        let _ = host.claim_owner(addr, "worker-2", 2).expect("claim2");
+        let err = host
+            .claim_next_effect(addr, "worker-2", 2)
+            .expect_err("ambiguous non-idempotent send must block blind retry after restart");
+        assert_eq!(err, DurableError::BlockedByUnknown(claimed.id.clone()));
+        assert_eq!(host.outbox_for(addr)[0].status, EffectStatus::Unknown);
+
+        // Only explicit operator reconciliation resolves the Unknown effect.
+        host.reconcile_unknown(&claimed.id, ReconcileAction::ConfirmDelivered, true)
+            .expect("reconcile");
+        assert_eq!(host.outbox_for(addr)[0].status, EffectStatus::Delivered);
+        assert_eq!(
+            host.claim_next_effect(addr, "worker-2", 2)
+                .expect("after reconcile"),
+            None
+        );
+    }
 }
