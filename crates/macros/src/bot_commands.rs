@@ -31,6 +31,7 @@ struct VariantAttrs {
 struct FieldSpec {
     ty: String,
     optional_inner: Option<String>,
+    span: Span,
 }
 
 enum VariantFields {
@@ -526,9 +527,16 @@ fn parse_variant_fields(items: &mut Tokens) -> Result<VariantFields, Error> {
         if ty_tokens.is_empty() {
             return Err((group.span(), "expected a field type in tuple variant"));
         }
+        let span = ty_tokens
+            .first()
+            .map_or_else(|| group.span(), TokenTree::span);
         let ty = tokens_to_string(ty_tokens);
         let optional_inner = extract_option_inner(ty_tokens);
-        specs.push(FieldSpec { ty, optional_inner });
+        specs.push(FieldSpec {
+            ty,
+            optional_inner,
+            span,
+        });
     }
     Ok(VariantFields::Tuple(specs))
 }
@@ -709,8 +717,8 @@ fn append_match_arm(arms: &mut String, spec: &ArmSpec<'_>) -> Result<(), Error> 
                     seen_optional = true;
                 } else if seen_optional {
                     return Err((
-                        span,
-                        "required command arguments must precede optional Option<T> arguments",
+                        field.span,
+                        "required command arguments must precede optional `Option<T>` arguments; move required parameters before any `Option<T>` field",
                     ));
                 }
                 if let Some(inner) = &field.optional_inner {

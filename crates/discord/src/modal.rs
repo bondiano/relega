@@ -22,6 +22,11 @@ pub enum ModalDecodeError {
 }
 
 /// Trait implemented by `#[derive(DiscordModal)]` structs.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `DiscordModal`",
+    label = "modal type must derive `DiscordModal`",
+    note = "add `#[derive(DiscordModal)]` with `#[modal(id = \"...\", title = \"...\")]` to `{Self}`"
+)]
 pub trait DiscordModal: Sized {
     /// Modal `custom_id` (`1..=100` bytes).
     const CUSTOM_ID: &'static str;
@@ -36,6 +41,11 @@ pub trait DiscordModal: Sized {
 }
 
 /// Trait parsing a raw submitted modal component JSON object into a Rust field type.
+#[diagnostic::on_unimplemented(
+    message = "modal field type `{Self}` cannot be decoded from a Discord modal",
+    label = "unsupported `DiscordModal` field type",
+    note = "use `String`, `bool`, `i64`, `u32`, `Vec<String>`, `Option<T>`, or implement `ModalFieldParse`"
+)]
 pub trait ModalFieldParse: Sized {
     /// Parse the component's submitted value(s).
     fn parse_modal_component(comp: &Value, field: &str) -> Result<Self, ModalDecodeError>;

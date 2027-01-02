@@ -141,11 +141,14 @@ fn parse_opts(tokens: &mut Tokens) -> Result<CustomIdOpts, Error> {
     if prefix.contains(&separator) {
         return Err((
             pspan,
-            "`prefix` in `#[custom_id(...)]` cannot contain the separator",
+            "`prefix` in `#[custom_id(...)]` cannot contain the separator; remove the separator from `prefix` or set a different `separator = \"...\"`",
         ));
     }
     if prefix.len() > MAX_CUSTOM_ID_BYTES {
-        return Err((pspan, "`prefix` exceeds Discord's 100-byte custom_id limit"));
+        return Err((
+            pspan,
+            "`prefix` exceeds Discord's 100-byte custom_id limit; shorten `#[custom_id(prefix = \"...\")]` to <= 100 bytes",
+        ));
     }
     Ok(CustomIdOpts {
         crate_path,
@@ -273,7 +276,7 @@ fn parse_enum_variants(body: &Group, opts: &CustomIdOpts) -> Result<Vec<VariantD
         if static_len > MAX_CUSTOM_ID_BYTES {
             return Err((
                 ident.span(),
-                "CustomId static prefix + variant name exceeds Discord's 100-byte limit",
+                "CustomId static prefix + variant name exceeds Discord's 100-byte limit; shorten `prefix` or add `#[custom_id(rename = \"...\")]`",
             ));
         }
         if !seen.insert(wire_name.clone()) {

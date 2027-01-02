@@ -32,6 +32,8 @@ use alloc::sync::Arc as Stored;
 type Stored<T> = T;
 
 use crate::bot::{Change, Context, DefaultEvent, Plugin};
+#[cfg(feature = "telegram")]
+use crate::command::BotCommands;
 use crate::metadata::{ALL_UPDATE_MASK, PluginMeta, ProgramTopology};
 use crate::scene::Scene;
 
@@ -667,6 +669,72 @@ impl<S, E, D, G: Send, U: Routable, Out, R: Select<S, E, D, G, U, Out>>
             ),
             self.interest_mask,
         )
+    }
+}
+
+#[cfg(feature = "telegram")]
+impl<S, E, D, G: Send, Out, R: Select<S, E, D, G, Update, Out>> Router<S, E, D, G, R, Update, Out> {
+    /// Register a `#[derive(BotCommands)]` handler whose command enum `C` is inferred
+    /// directly from the handler's first parameter (`async fn handle(cmd: MyCmd, ...)`).
+    ///
+    /// Automatically registers `C::command_specs()` into [`PluginMeta`] for startup
+    /// `setMyCommands` discovery without repeating `bot_commands::<C>()`. Parse failures
+    /// convert into `E` via `From<CommandArgsError>`; use [`Self::on_typed_commands_result`]
+    /// to handle invalid arguments inline.
+    pub fn on_typed_commands<C, H, A, M>(
+        self,
+        handler: H,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, Update, Out>, Update, Out>
+    where
+        C: BotCommands,
+        CommandArgsError: Into<E>,
+        S: Send,
+        E: Send,
+        Out: Send,
+        H: Handler<C, G, A, M, Output = ResultOf<S, E, Out>>,
+        Stored<H>: Clone,
+        A: FromContext<S, D, Update>,
+    {
+        self.on(bot_commands::<C>(), handler)
+    }
+
+    /// Register a `#[derive(BotCommands)]` handler scoped to `@username` whose command enum
+    /// `C` is inferred directly from the handler's first parameter.
+    pub fn on_typed_commands_for<C, H, A, M>(
+        self,
+        username: impl AsRef<str>,
+        handler: H,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, Update, Out>, Update, Out>
+    where
+        C: BotCommands,
+        CommandArgsError: Into<E>,
+        S: Send,
+        E: Send,
+        Out: Send,
+        H: Handler<C, G, A, M, Output = ResultOf<S, E, Out>>,
+        Stored<H>: Clone,
+        A: FromContext<S, D, Update>,
+    {
+        self.on(bot_commands_for::<C>(username), handler)
+    }
+
+    /// Register a `#[derive(BotCommands)]` handler with separate valid-command and
+    /// invalid-argument handlers, inferring `C` from `on_ok`'s first parameter and exporting
+    /// `C::command_specs()` into [`PluginMeta`].
+    pub fn on_typed_commands_result<C, H1, H2, A1, A2, M1, M2>(
+        self,
+        on_ok: H1,
+        on_invalid: H2,
+    ) -> Router<S, E, D, G, impl Select<S, E, D, G, Update, Out>, Update, Out>
+    where
+        C: BotCommands,
+        H1: Handler<C, G, A1, M1, Output = ResultOf<S, E, Out>>,
+        H2: Handler<CommandArgsError, (), A2, M2, Output = ResultOf<S, E, Out>>,
+        Stored<(H1, H2)>: Clone,
+        A1: FromContext<S, D, Update>,
+        A2: FromContext<S, D, Update>,
+    {
+        self.on_result(bot_commands::<C>(), on_ok, on_invalid)
     }
 }
 

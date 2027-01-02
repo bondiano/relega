@@ -10,7 +10,9 @@ use relega_discord_client::requests::{
     CreateInteractionResponse, ExecuteWebhook, GetEntitlements, UpdateOriginalWebhookMessage,
 };
 use relega_discord_client::{Client, ClientError, DiscordFile, Transport};
-use relega_discord_types::components::{MessageComponent, validate_v2_tree};
+use relega_discord_types::components::{
+    ComponentTreeError, MessageComponent, validate_modal, validate_v2_tree,
+};
 use relega_discord_types::models::{
     CreateInteractionResponseBodyUnion, CreateMessageInteractionCallbackRequest,
     ExecuteWebhookBodyUnion, IncomingWebhookInteractionRequest, IncomingWebhookRequestPartial,
@@ -113,6 +115,14 @@ pub enum CtxError<E> {
     /// Components V2 layout violated Discord limits.
     #[error("Components V2 validation failed")]
     InvalidComponents,
+    /// Dynamic component or modal `custom_id` was empty or exceeded Discord's 100-byte limit.
+    #[error(
+        "Discord custom_id length {len} is outside 1..=100 bytes; shorten payload before sending"
+    )]
+    InvalidCustomId {
+        /// Encoded byte length of the offending `custom_id`.
+        len: usize,
+    },
     /// Modal cannot be shown after the interaction was already deferred or acknowledged.
     #[error("cannot show a modal after the interaction has already been acknowledged")]
     AlreadyAcknowledged,
@@ -566,7 +576,10 @@ impl<T: Transport + 'static> Ctx<T> {
         components: Vec<MessageComponent>,
         ephemeral: bool,
     ) -> Result<(), CtxError<T::Error>> {
-        let _ = validate_v2_tree(&components).map_err(|_| CtxError::InvalidComponents)?;
+        let _ = validate_v2_tree(&components).map_err(|err| match err {
+            ComponentTreeError::InvalidCustomIdLen(len) => CtxError::InvalidCustomId { len },
+            _ => CtxError::InvalidComponents,
+        })?;
         let flags = if ephemeral {
             MessageFlags::IS_COMPONENTS_V2.union(MessageFlags::EPHEMERAL)
         } else {
@@ -648,7 +661,10 @@ impl<T: Transport + 'static> Ctx<T> {
         components: Vec<MessageComponent>,
         ephemeral: bool,
     ) -> Result<(), CtxError<T::Error>> {
-        let _ = validate_v2_tree(&components).map_err(|_| CtxError::InvalidComponents)?;
+        let _ = validate_v2_tree(&components).map_err(|err| match err {
+            ComponentTreeError::InvalidCustomIdLen(len) => CtxError::InvalidCustomId { len },
+            _ => CtxError::InvalidComponents,
+        })?;
         let flags = if ephemeral {
             MessageFlags::IS_COMPONENTS_V2.union(MessageFlags::EPHEMERAL)
         } else {
@@ -699,6 +715,10 @@ impl<T: Transport + 'static> Ctx<T> {
         &self,
         modal: ModalInteractionCallbackRequest,
     ) -> Result<(), CtxError<T::Error>> {
+        validate_modal(&modal).map_err(|err| match err {
+            ComponentTreeError::InvalidCustomIdLen(len) => CtxError::InvalidCustomId { len },
+            _ => CtxError::InvalidComponents,
+        })?;
         let mut guard = self.ack.lock().await;
         match *guard {
             AckState::Pending => {}

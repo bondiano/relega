@@ -110,6 +110,11 @@ pub enum CommandOutcome {
 /// Unifies command matching, typed argument parsing, and `setMyCommands` menu metadata
 /// in a single enum so handlers never write manual `if cmd.matches_name(...)` branches
 /// or maintain duplicate command descriptor tables.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `BotCommands`",
+    label = "command enum must derive `BotCommands`",
+    note = "add `#[derive(BotCommands)]` to `{Self}` or pass a `BotCommands` enum as the handler's first parameter"
+)]
 pub trait BotCommands: Sized + Send + 'static {
     /// Static `(name, description)` entries in declaration order for `setMyCommands`.
     ///

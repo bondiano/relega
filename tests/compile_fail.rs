@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use relega::BotCommands;
 use relega::bot::{Bot, Change, Context, Plugin, Program, Provides};
+use relega::telegram::keyboard::{InlineKeyboard, KeyboardError};
+use relega::telegram::prelude::CallbackData;
 use relega::telegram::router::{Command as RouterCommand, Router, command};
 use serde_json::Value;
 
@@ -441,5 +444,118 @@ pub fn check() {
 ",
         "NO_CORE_TG_MATCHER",
         &["unresolved import `relega::core::router::text`"],
+    );
+}
+
+#[derive(BotCommands)]
+enum OrderMenuCmd {
+    /// Open an order card
+    Order(u64),
+    /// Show help
+    Help,
+}
+
+#[derive(CallbackData)]
+#[callback(prefix = "ord")]
+enum DynamicCallbackAction {
+    Open { token: String },
+}
+
+#[test]
+fn telegram_typed_commands_inferred_from_handler_arg_and_dynamic_callback_fails_before_send() {
+    async fn handle_order(cmd: OrderMenuCmd) -> Result<Change<()>, String> {
+        match cmd {
+            OrderMenuCmd::Order(id) => {
+                let _ = id;
+            }
+            OrderMenuCmd::Help => {}
+        }
+        Ok(Change::Handled)
+    }
+
+    let router = Router::<(), String, ()>::new().on_typed_commands(handle_order);
+    let specs = router.metadata().commands;
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].command, "order");
+    assert_eq!(specs[1].command, "help");
+
+    let oversized = DynamicCallbackAction::Open {
+        token: "x".repeat(70),
+    };
+    assert!(matches!(
+        oversized.pack(),
+        Err(KeyboardError::CallbackDataTooLong { max: 64, .. })
+    ));
+
+    let mut wire_sends = 0_usize;
+    let build_result = InlineKeyboard::builder()
+        .callback_data("Open order", &oversized)
+        .build();
+    if build_result.is_ok() {
+        wire_sends += 1;
+    }
+    assert!(matches!(
+        build_result,
+        Err(KeyboardError::CallbackDataTooLong { max: 64, .. })
+    ));
+    assert_eq!(
+        wire_sends, 0,
+        "oversized dynamic callback_data must fail before any wire send"
+    );
+}
+
+#[test]
+fn telegram_b02_dsl_compile_fail_diagnostics_point_to_source_line_with_fix_hints() {
+    // 1. Bad handler signature on inferred `on_typed_commands` (not a `BotCommands` enum).
+    assert_diagnostic(
+        "telegram_typed_commands_bad_arg",
+        r"
+use relega::bot::{Change, Plugin};
+use relega::telegram::router::Router;
+struct NotCommands;
+async fn bad(_cmd: NotCommands) -> Result<Change<()>, String> {
+    Ok(Change::Handled)
+}
+pub fn build() -> impl Plugin<(), String, ()> {
+    Router::new().on_typed_commands(bad) // BAD_TYPED_CMD
+}
+",
+        "BAD_TYPED_CMD",
+        &["does not implement `BotCommands`", "derive `BotCommands`"],
+    );
+
+    // 2. Required parameter placed after an optional `Option<T>` parameter in `BotCommands`.
+    assert_diagnostic(
+        "telegram_bot_commands_required_after_optional",
+        r"
+use relega::BotCommands;
+#[derive(BotCommands)]
+pub enum BadOrderCmd {
+    Create(
+        Option<String>,
+        u64, // BAD_REQ_PARAM
+    ),
+}
+",
+        "BAD_REQ_PARAM",
+        &[
+            "required command arguments must precede optional",
+            "move required parameters before any",
+        ],
+    );
+
+    // 3. Static `CallbackData` prefix + variant name exceeding Telegram's 64-byte limit.
+    assert_diagnostic(
+        "telegram_callback_data_static_overflow",
+        r#"
+use relega::telegram::CallbackData;
+#[derive(CallbackData)]
+#[callback(prefix = "very_long_telegram_callback_namespace_prefix_order")]
+pub enum HugeCallback {
+    ConfirmOrderPaymentAction, // BAD_CALLBACK_SIZE
+}
+"#,
+        "BAD_CALLBACK_SIZE",
+        &["exceeds Telegram's 64-byte", "shorten `prefix`"],
     );
 }

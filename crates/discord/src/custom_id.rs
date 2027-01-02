@@ -33,6 +33,11 @@ pub enum CustomIdError {
 }
 
 /// Trait implemented by `#[derive(CustomId)]` for typed Discord button/select/modal IDs.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `CustomId`",
+    label = "component payload must derive `CustomId`",
+    note = "add `#[derive(CustomId)]` with `#[custom_id(prefix = \"...\")]` to `{Self}`"
+)]
 pub trait CustomId: Sized {
     /// Stable prefix identifying this component namespace.
     const PREFIX: &'static str;

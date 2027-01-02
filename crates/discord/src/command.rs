@@ -281,6 +281,11 @@ pub trait SlashChoice: Sized {
 }
 
 /// Trait implemented by any Rust type usable as a Discord Slash Command option.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a Discord slash command option",
+    label = "unsupported `SlashArg` option type",
+    note = "use `String`, `i64`, `f64`, `bool`, `UserId`, `ChannelId`, `RoleId`, `AttachmentId`, `Snowflake`, `Option<T>`, `#[derive(SlashChoice)]`, or implement `SlashArg`"
+)]
 pub trait SlashArg: Sized {
     /// Discord option type number.
     const OPTION_TYPE: SlashOptionType;
@@ -483,6 +488,11 @@ pub fn extract_subcommand_option(
 }
 
 /// Trait implemented by `#[derive(SlashCommands)]`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `SlashCommands`",
+    label = "command enum must derive `SlashCommands`",
+    note = "add `#[derive(SlashCommands)]` to `{Self}` or pass a `SlashCommands` enum as the second handler argument (`|ctx, cmd: MyCmd| ...`)"
+)]
 pub trait SlashCommands: Sized {
     /// Return Discord API v10 registration specs for every command variant.
     fn command_specs() -> Vec<SlashCommandSpec>;

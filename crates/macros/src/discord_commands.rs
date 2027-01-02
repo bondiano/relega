@@ -520,7 +520,7 @@ fn parse_named_fields(group: &Group) -> Result<Vec<ParsedField>, Error> {
         } else if saw_optional {
             return Err((
                 field_ident.span(),
-                "Discord requires all mandatory slash command options to appear before optional `Option<T>` options",
+                "Discord requires all mandatory slash command options to appear before optional `Option<T>` options; move this required field above optional fields",
             ));
         }
 
@@ -632,7 +632,7 @@ pub(crate) fn expand_slash_commands(input: TokenStream) -> Result<TokenStream, E
         if !is_valid_discord_ident(&cmd_name) {
             return Err((
                 variant.span(),
-                "Discord slash command name must be 1..=32 lowercase chars, digits, `-`, or `_`",
+                "Discord slash command name must be 1..=32 lowercase chars, digits, `-`, or `_`; rename the variant or set `#[command(name = \"lowercase_name\")]`",
             ));
         }
         if let Some(group_name) = &vopts.group

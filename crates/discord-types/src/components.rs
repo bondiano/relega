@@ -279,6 +279,68 @@ pub enum ComponentTreeError {
     ActionRowOverflow(usize),
     /// A component `custom_id` is empty or exceeds [`MAX_CUSTOM_ID_LEN`] (`100`).
     InvalidCustomIdLen(usize),
+    /// A modal `title` is empty or exceeds [`MAX_MODAL_TITLE_LEN`] (`45`).
+    InvalidModalTitleLen(usize),
+}
+
+/// Validate a [`ModalInteractionCallbackRequest`] before sending it over HTTP.
+///
+/// Rejects empty or `> 100`-byte modal/component `custom_id` values and invalid modal titles
+/// before any network request leaves the process.
+pub fn validate_modal(modal: &ModalInteractionCallbackRequest) -> Result<(), ComponentTreeError> {
+    if !is_valid_custom_id(&modal.data.custom_id) {
+        return Err(ComponentTreeError::InvalidCustomIdLen(
+            modal.data.custom_id.len(),
+        ));
+    }
+    let title_len = modal.data.title.chars().count();
+    if title_len == 0 || title_len > MAX_MODAL_TITLE_LEN {
+        return Err(ComponentTreeError::InvalidModalTitleLen(title_len));
+    }
+    for comp in &modal.data.components {
+        validate_modal_component(comp)?;
+    }
+    Ok(())
+}
+
+fn validate_modal_component(comp: &ModalComponent) -> Result<(), ComponentTreeError> {
+    match comp {
+        ModalComponent::Label(label) => validate_modal_label_child(&label.component),
+        ModalComponent::ActionRow(row) => {
+            for child in &row.components {
+                if !is_valid_custom_id(&child.custom_id) {
+                    return Err(ComponentTreeError::InvalidCustomIdLen(
+                        child.custom_id.len(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_modal_label_child(child: &ModalLabelChild) -> Result<(), ComponentTreeError> {
+    let cid = match child {
+        ModalLabelChild::TextInput(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::Checkbox(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::ColorPicker(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::StringSelect(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::UserSelect(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::RoleSelect(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::MentionableSelect(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::ChannelSelect(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::FileUpload(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::RadioGroup(c) => Some(c.custom_id.as_str()),
+        ModalLabelChild::CheckboxGroup(c) => Some(c.custom_id.as_str()),
+        _ => None,
+    };
+    if let Some(id) = cid
+        && !is_valid_custom_id(id)
+    {
+        return Err(ComponentTreeError::InvalidCustomIdLen(id.len()));
+    }
+    Ok(())
 }
 
 /// Validate a Components V2 message component tree against Discord API v10 limits.

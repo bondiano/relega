@@ -216,7 +216,7 @@ fn validate_component(value: &str, separator: &str, span: Span) -> Result<(), Er
     if value.len() > MAX_CALLBACK_BYTES {
         return Err((
             span,
-            "callback prefix or variant name exceeds Telegram's 64-byte UTF-8 limit",
+            "callback prefix or variant name exceeds Telegram's 64-byte UTF-8 limit; shorten `prefix` or add `#[callback(rename = \"...\")]`",
         ));
     }
     Ok(())
@@ -281,7 +281,7 @@ fn parse_enum_variants(body: &Group, opts: &CallbackOpts) -> Result<Vec<EnumVari
         if opts.prefix.len() + opts.separator.len() + wire_name.len() > MAX_CALLBACK_BYTES {
             return Err((
                 ident.span(),
-                "callback prefix + separator + variant wire name exceeds Telegram's 64-byte limit",
+                "callback prefix + separator + variant wire name exceeds Telegram's 64-byte limit; shorten `prefix` or add `#[callback(rename = \"...\")]`",
             ));
         }
         if !seen_wires.insert(wire_name.clone()) {
