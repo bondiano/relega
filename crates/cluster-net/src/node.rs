@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fmt;
-use std::future::{Future, pending};
+use std::future::{Future, pending, poll_fn};
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use relega_cluster::codec::{
@@ -35,7 +36,7 @@ use tokio::sync::{
     Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch,
 };
 use tokio::task::{JoinHandle, JoinSet, spawn_blocking, yield_now};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 
@@ -77,6 +78,8 @@ const SINGLE_SHARD_REMOTE_COALESCE_MAX_US: u64 = 900;
 const REMOTE_FORWARD_BURST_WINDOW: Duration = Duration::from_millis(50);
 const MAX_FORWARD_BATCH: usize = 64;
 const MAX_FORWARD_BATCH_BYTES: usize = 128 * 1024;
+const MAX_FORWARD_IN_FLIGHT: usize = 2;
+const FORWARD_FAST_DISK_MAX_YIELDS: usize = 6;
 const FORWARD_BATCH_COALESCE_US: u64 = 80;
 const FORWARD_BATCHER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const MULTI_SHARD_BATCH_WINDOW_MAX_US: u64 = 6_000;
@@ -4479,9 +4482,141 @@ fn get_or_spawn_forward_batcher(
     tx
 }
 
+struct PendingForwardReply {
+    waiter_key: (NodeId, u64, u64),
+    rx: oneshot::Receiver<RpcResult>,
+    deadline: Pin<Box<Sleep>>,
+    is_single: bool,
+    waiters: Vec<oneshot::Sender<ForwardBatchOutcome>>,
+}
+
+fn drain_ready_forward_items(
+    rx: &mut mpsc::Receiver<ForwardProposeItem>,
+    batch: &mut Vec<ForwardProposeItem>,
+    batch_bytes: &mut usize,
+) -> usize {
+    let before = batch.len();
+    while batch.len() < MAX_FORWARD_BATCH && *batch_bytes < MAX_FORWARD_BATCH_BYTES {
+        match rx.try_recv() {
+            Ok(item) => {
+                if item.reply.is_closed() {
+                    continue;
+                }
+                *batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
+                batch.push(item);
+            }
+            Err(_) => break,
+        }
+    }
+    batch.len() - before
+}
+
+async fn poll_next_forward_reply(
+    pending_replies: &mut Vec<PendingForwardReply>,
+    node: &NodeInner,
+) -> (
+    Result<RpcResult, ClusterError>,
+    bool,
+    Vec<oneshot::Sender<ForwardBatchOutcome>>,
+) {
+    if pending_replies.is_empty() {
+        pending::<()>().await;
+        unreachable!("pending() never resolves");
+    }
+    poll_fn(|cx| {
+        for idx in 0..pending_replies.len() {
+            if let Poll::Ready(res) = Pin::new(&mut pending_replies[idx].rx).poll(cx) {
+                let entry = pending_replies.swap_remove(idx);
+                if let Ok(rpc_res) = res {
+                    return Poll::Ready((Ok(rpc_res), entry.is_single, entry.waiters));
+                }
+                node.rpc_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&entry.waiter_key);
+                return Poll::Ready((Err(ClusterError::Unknown), entry.is_single, entry.waiters));
+            }
+            if pending_replies[idx].deadline.as_mut().poll(cx).is_ready() {
+                let entry = pending_replies.swap_remove(idx);
+                node.rpc_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&entry.waiter_key);
+                return Poll::Ready((Err(ClusterError::Unknown), entry.is_single, entry.waiters));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+fn resolve_forward_batch_rpc(
+    res: Result<RpcResult, ClusterError>,
+    is_single: bool,
+    waiters: Vec<oneshot::Sender<ForwardBatchOutcome>>,
+) {
+    match res {
+        Ok(RpcResult::Outcome(raw)) => match decode_outcome(&raw) {
+            Ok(out) if is_single => {
+                if let Some(tx) = waiters.into_iter().next() {
+                    let _ = tx.send(ForwardBatchOutcome::Outcome(out));
+                }
+            }
+            Ok(Outcome::Batch(outcomes)) if outcomes.len() == waiters.len() => {
+                for (tx, out) in waiters.into_iter().zip(outcomes) {
+                    let _ = tx.send(ForwardBatchOutcome::Outcome(out));
+                }
+            }
+            Ok(_) => {
+                for tx in waiters {
+                    let _ = tx.send(ForwardBatchOutcome::Fallback);
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:?}");
+                for tx in waiters {
+                    let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Wire(
+                        WireError::Decode(msg.clone()),
+                    )));
+                }
+            }
+        },
+        Ok(RpcResult::NotLeader { leader_hint }) => {
+            for tx in waiters {
+                let _ = tx.send(ForwardBatchOutcome::NotLeader(leader_hint));
+            }
+        }
+        Ok(RpcResult::Error { code, .. }) if code == "backpressure" => {
+            for tx in waiters {
+                let _ = tx.send(ForwardBatchOutcome::Err(
+                    ClusterError::AdmissionBackpressure,
+                ));
+            }
+        }
+        Ok(RpcResult::Error { code, .. }) if code == "overloaded" => {
+            for tx in waiters {
+                let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Overloaded));
+            }
+        }
+        Ok(RpcResult::Error { code, message }) if code != "unknown" && code != "not_voter" => {
+            for tx in waiters {
+                let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Rejected {
+                    code: code.clone(),
+                    message: message.clone(),
+                }));
+            }
+        }
+        _ => {
+            for tx in waiters {
+                let _ = tx.send(ForwardBatchOutcome::Fallback);
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "adaptive burst coalescing and pipelined forwarded-batch RPC dispatch for a single (leader, shard)"
+    reason = "zero-spawn adaptive burst coalescing and event-driven pipelined forwarded-batch RPC dispatch for a single (leader, shard)"
 )]
 async fn run_forward_batcher(
     node: Arc<NodeInner>,
@@ -4490,19 +4625,37 @@ async fn run_forward_batcher(
     mut rx: mpsc::Receiver<ForwardProposeItem>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let in_flight = Arc::new(AtomicUsize::new(0));
+    let fallback_in_flight = Arc::new(AtomicUsize::new(0));
+    let mut pending_replies: Vec<PendingForwardReply> =
+        Vec::with_capacity(MAX_FORWARD_IN_FLIGHT + 1);
+    let mut cached_peer: Option<(u64, mpsc::Sender<WireFrame>)> = None;
     let mut last_burst_at: Option<Instant> = None;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        let first = tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            res = timeout(FORWARD_BATCHER_IDLE_TIMEOUT, rx.recv()) => match res {
-                Ok(Some(item)) => item,
-                Ok(None) | Err(_) => break,
-            },
+        let first = if pending_replies.is_empty() {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                res = timeout(FORWARD_BATCHER_IDLE_TIMEOUT, rx.recv()) => match res {
+                    Ok(Some(item)) => item,
+                    Ok(None) | Err(_) => break,
+                },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                (res, is_single, waiters) = poll_next_forward_reply(&mut pending_replies, &node) => {
+                    resolve_forward_batch_rpc(res, is_single, waiters);
+                    continue;
+                }
+                maybe = rx.recv() => match maybe {
+                    Some(item) => item,
+                    None => break,
+                },
+            }
         };
         if first.reply.is_closed() {
             continue;
@@ -4510,69 +4663,81 @@ async fn run_forward_batcher(
         let mut batch = Vec::with_capacity(MAX_FORWARD_BATCH);
         let mut batch_bytes = first.approx_bytes;
         batch.push(first);
-        while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
-            match rx.try_recv() {
-                Ok(item) => {
-                    if item.reply.is_closed() {
-                        continue;
-                    }
-                    batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
-                    batch.push(item);
-                }
-                Err(_) => break,
-            }
-        }
+        let _ = drain_ready_forward_items(&mut rx, &mut batch, &mut batch_bytes);
         let recent_burst = last_burst_at.is_some_and(|t| t.elapsed() < REMOTE_FORWARD_BURST_WINDOW);
         let fast_disk = node.disk_pool.ewma_fsync_us() < FAST_FSYNC_THRESHOLD_US;
-        if batch.len() < MAX_FORWARD_BATCH
-            && batch_bytes < MAX_FORWARD_BATCH_BYTES
-            && (in_flight.load(Ordering::Relaxed) > 0 || recent_burst)
-        {
+        let total_in_flight = pending_replies.len() + fallback_in_flight.load(Ordering::Relaxed);
+        if batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
             if fast_disk {
-                // On fast fdatasync/NVMe links (<2 ms), never sleep on an epoll timer: yield once
-                // (~5 us) so sibling tasks awakened on this Tokio runtime coalesce into one
-                // `Command::Batch` frame with zero kernel timer slack.
-                yield_now().await;
-                while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
-                    match rx.try_recv() {
-                        Ok(item) => {
-                            if item.reply.is_closed() {
-                                continue;
+                if total_in_flight >= MAX_FORWARD_IN_FLIGHT && !pending_replies.is_empty() {
+                    // Two forwarded batches are already pipelined on the leader: coalesce
+                    // additional arrivals event-driven until a pipelined reply returns or the
+                    // batch fills — zero Tokio 1 ms timer-wheel slack.
+                    while batch.len() < MAX_FORWARD_BATCH
+                        && batch_bytes < MAX_FORWARD_BATCH_BYTES
+                        && pending_replies.len() + fallback_in_flight.load(Ordering::Relaxed)
+                            >= MAX_FORWARD_IN_FLIGHT
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.changed() => break,
+                            (res, is_single, waiters) = poll_next_forward_reply(&mut pending_replies, &node) => {
+                                resolve_forward_batch_rpc(res, is_single, waiters);
+                                let _ = drain_ready_forward_items(&mut rx, &mut batch, &mut batch_bytes);
+                                break;
                             }
-                            batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
-                            batch.push(item);
+                            maybe = rx.recv() => match maybe {
+                                Some(item) => {
+                                    if !item.reply.is_closed() {
+                                        batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
+                                        batch.push(item);
+                                    }
+                                    let _ = drain_ready_forward_items(&mut rx, &mut batch, &mut batch_bytes);
+                                }
+                                None => break,
+                            }
                         }
-                        Err(_) => break,
+                    }
+                } else if total_in_flight > 0 || recent_burst {
+                    // Sweep sibling tasks awakened on other Tokio workers using bounded yields
+                    // (zero kernel timer slack) while arrivals keep flowing.
+                    let mut empty_yields = 0_usize;
+                    for _ in 0..FORWARD_FAST_DISK_MAX_YIELDS {
+                        if batch.len() >= MAX_FORWARD_BATCH
+                            || batch_bytes >= MAX_FORWARD_BATCH_BYTES
+                        {
+                            break;
+                        }
+                        yield_now().await;
+                        let added =
+                            drain_ready_forward_items(&mut rx, &mut batch, &mut batch_bytes);
+                        if added == 0 {
+                            empty_yields += 1;
+                            if empty_yields >= 2 || (total_in_flight == 0 && batch.len() >= 16) {
+                                break;
+                            }
+                        } else {
+                            empty_yields = 0;
+                        }
                     }
                 }
-            } else {
+            } else if total_in_flight > 0 || recent_burst {
                 let due = Instant::now() + Duration::from_micros(FORWARD_BATCH_COALESCE_US);
                 while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => break,
+                        (res, is_single, waiters) = poll_next_forward_reply(&mut pending_replies, &node), if !pending_replies.is_empty() => {
+                            resolve_forward_batch_rpc(res, is_single, waiters);
+                        }
                         () = sleep_until(due) => break,
                         maybe = rx.recv() => match maybe {
                             Some(item) => {
-                                if item.reply.is_closed() {
-                                    continue;
+                                if !item.reply.is_closed() {
+                                    batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
+                                    batch.push(item);
                                 }
-                                batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
-                                batch.push(item);
-                                while batch.len() < MAX_FORWARD_BATCH
-                                    && batch_bytes < MAX_FORWARD_BATCH_BYTES
-                                {
-                                    match rx.try_recv() {
-                                        Ok(next) => {
-                                            if next.reply.is_closed() {
-                                                continue;
-                                            }
-                                            batch_bytes = batch_bytes.saturating_add(next.approx_bytes);
-                                            batch.push(next);
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
+                                let _ = drain_ready_forward_items(&mut rx, &mut batch, &mut batch_bytes);
                             }
                             None => break,
                         }
@@ -4594,90 +4759,103 @@ async fn run_forward_batcher(
             .unwrap_or(u64::MAX)
             .max(1);
         let is_single = batch.len() == 1;
+        let mut cmds = Vec::with_capacity(batch.len());
+        let mut waiters = Vec::with_capacity(batch.len());
+        for item in batch {
+            cmds.push(item.command);
+            waiters.push(item.reply);
+        }
         let encoded = if is_single {
-            encode_command(&batch[0].command)
+            encode_command(&cmds[0])
         } else {
-            let cmds: Vec<Command> = batch.iter().map(|item| item.command.clone()).collect();
             encode_command(&Command::Batch(cmds))
         };
-        let waiters: Vec<oneshot::Sender<ForwardBatchOutcome>> =
-            batch.into_iter().map(|item| item.reply).collect();
-        in_flight.fetch_add(1, Ordering::Relaxed);
-        let guard = AtomicInFlightGuard(Arc::clone(&in_flight));
+        if cached_peer.as_ref().is_none_or(|(_, tx)| tx.is_closed()) {
+            cached_peer = node
+                .peers
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&leader)
+                .filter(|p| !p.is_closed())
+                .map(|p| (p.conn_id, p.control_tx.clone()));
+        }
+        let mut fallback_body = Some(RpcBody::Propose {
+            command: encoded,
+            deadline_ms: fwd_ms,
+        });
+        if !is_blocked(&node, leader)
+            && let Some((conn_id, peer_tx)) = cached_peer.as_ref()
+        {
+            let req_id = node.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+            let waiter_key = (leader, *conn_id, req_id);
+            let (resp_tx, resp_rx) = oneshot::channel();
+            node.rpc_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(waiter_key, resp_tx);
+            let frame = WireFrame::RpcRequest {
+                req_id,
+                shard,
+                body: fallback_body.take().expect("body present"),
+            };
+            match peer_tx.try_send(frame) {
+                Ok(()) => {
+                    pending_replies.push(PendingForwardReply {
+                        waiter_key,
+                        rx: resp_rx,
+                        deadline: Box::pin(sleep_until(Instant::now() + rpc_deadline)),
+                        is_single,
+                        waiters,
+                    });
+                    continue;
+                }
+                Err(mpsc::error::TrySendError::Full(WireFrame::RpcRequest { body, .. })) => {
+                    node.rpc_waiters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&waiter_key);
+                    fallback_body = Some(body);
+                }
+                Err(mpsc::error::TrySendError::Closed(WireFrame::RpcRequest { body, .. })) => {
+                    node.rpc_waiters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&waiter_key);
+                    cached_peer = None;
+                    fallback_body = Some(body);
+                }
+                Err(_) => {
+                    node.rpc_waiters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&waiter_key);
+                    cached_peer = None;
+                }
+            }
+        }
+        let Some(body) = fallback_body else {
+            for tx in waiters {
+                let _ = tx.send(ForwardBatchOutcome::Fallback);
+            }
+            continue;
+        };
+        fallback_in_flight.fetch_add(1, Ordering::Relaxed);
+        let guard = AtomicInFlightGuard(Arc::clone(&fallback_in_flight));
         let node_ref = Arc::clone(&node);
         tokio::spawn(async move {
             let _guard = guard;
-            let res = send_peer_rpc_inner(
-                &node_ref,
-                leader,
-                shard,
-                RpcBody::Propose {
-                    command: encoded,
-                    deadline_ms: fwd_ms,
-                },
-                rpc_deadline,
-            )
-            .await;
-            match res {
-                Ok(RpcResult::Outcome(raw)) => match decode_outcome(&raw) {
-                    Ok(out) if is_single => {
-                        if let Some(tx) = waiters.into_iter().next() {
-                            let _ = tx.send(ForwardBatchOutcome::Outcome(out));
-                        }
-                    }
-                    Ok(Outcome::Batch(outcomes)) if outcomes.len() == waiters.len() => {
-                        for (tx, out) in waiters.into_iter().zip(outcomes) {
-                            let _ = tx.send(ForwardBatchOutcome::Outcome(out));
-                        }
-                    }
-                    Ok(_) => {
-                        for tx in waiters {
-                            let _ = tx.send(ForwardBatchOutcome::Fallback);
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:?}");
-                        for tx in waiters {
-                            let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Wire(
-                                WireError::Decode(msg.clone()),
-                            )));
-                        }
-                    }
-                },
-                Ok(RpcResult::NotLeader { leader_hint }) => {
-                    for tx in waiters {
-                        let _ = tx.send(ForwardBatchOutcome::NotLeader(leader_hint));
-                    }
-                }
-                Ok(RpcResult::Error { code, .. }) if code == "backpressure" => {
-                    for tx in waiters {
-                        let _ = tx.send(ForwardBatchOutcome::Err(
-                            ClusterError::AdmissionBackpressure,
-                        ));
-                    }
-                }
-                Ok(RpcResult::Error { code, .. }) if code == "overloaded" => {
-                    for tx in waiters {
-                        let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Overloaded));
-                    }
-                }
-                Ok(RpcResult::Error { code, message })
-                    if code != "unknown" && code != "not_voter" =>
-                {
-                    for tx in waiters {
-                        let _ = tx.send(ForwardBatchOutcome::Err(ClusterError::Rejected {
-                            code: code.clone(),
-                            message: message.clone(),
-                        }));
-                    }
-                }
-                _ => {
-                    for tx in waiters {
-                        let _ = tx.send(ForwardBatchOutcome::Fallback);
-                    }
-                }
-            }
+            let res = send_peer_rpc_inner(&node_ref, leader, shard, body, rpc_deadline).await;
+            resolve_forward_batch_rpc(res, is_single, waiters);
         });
+    }
+    if !pending_replies.is_empty() {
+        let mut guard = node
+            .rpc_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for entry in pending_replies {
+            guard.remove(&entry.waiter_key);
+        }
     }
     let mut map = node
         .forward_batchers
