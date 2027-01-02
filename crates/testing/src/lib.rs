@@ -19,6 +19,7 @@
 pub mod agent;
 pub mod boundary;
 mod check;
+pub mod contracts;
 mod conversation;
 #[cfg(feature = "dialog")]
 pub mod dialog_driver;
@@ -36,6 +37,7 @@ pub mod omni;
 pub mod render;
 #[cfg(feature = "tokio")]
 pub mod rig;
+pub mod topology;
 
 use std::pin::pin;
 use std::task::{Context as TaskContext, Poll, Waker};
