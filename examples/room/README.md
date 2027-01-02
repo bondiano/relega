@@ -33,8 +33,12 @@ The commands below cross-compile the library and [device adapter](examples/devic
 ## Run and Test
 
 ```sh
-# All portable, group, CBOR fixture, and cluster simulation tests
+# All portable, group, reservation, CBOR fixture, cluster simulation, and seeded failure tests
 cargo test --locked -p relega-room
+
+# Three-level architecture course (SupportCase + RoomReservation: maps, CI boundaries, contracts, seeded sim)
+cargo test --locked -p relega-room --test seeded_failure_sim -- --nocapture
+cargo test --locked -p relega-testing --test three_level_course_and_atlas
 
 # Cluster replication parity test only
 cargo test --locked -p relega-room --test replication
@@ -42,3 +46,7 @@ cargo test --locked -p relega-room --test replication
 # Device CBOR fixture test only
 cargo test --locked -p relega-room --test cbor_device
 ```
+
+## Three-Level Architecture Course (`X12`)
+
+`relega-room` (`RoomReservation`) serves as the chat-free companion application to 4-channel `SupportCase` across all three architectural levels (Level 1 pure domain & projections, Level 2 DOT/Mermaid maps + CI boundary/topology/contract checks, Level 3 durable booking saga + `SeededAppSimulator` failure testing) with **zero messaging SDK dependencies**. See [docs/architecture/three-level-architecture-course.md](../../docs/architecture/three-level-architecture-course.md).

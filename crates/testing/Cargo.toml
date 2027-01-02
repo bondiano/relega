@@ -60,6 +60,10 @@ name = "app_architecture_graph"
 required-features = ["dialog"]
 
 [[test]]
+name = "three_level_course_and_atlas"
+required-features = ["dialog"]
+
+[[test]]
 name = "discord_conversation"
 required-features = ["discord"]
 

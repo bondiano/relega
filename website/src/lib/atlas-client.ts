@@ -1,5 +1,6 @@
 import {
   ARCH_DATA,
+  ARCH_DIFF_FIXTURE,
   ARCH_DOC_ROUTES,
   type ArchFlow,
   type ArchLayer,
@@ -807,6 +808,109 @@ export function mountArchitecture(locale: Locale) {
     }
   }
 
+  function renderDiffView() {
+    const isRu = locale === 'ru';
+    const fx = ARCH_DIFF_FIXTURE;
+    const v1Edges = new Set(fx.v1.crate_edges.map(([a, b]) => `${a}->${b}`));
+    const v2Edges = new Set(fx.v2.crate_edges.map(([a, b]) => `${a}->${b}`));
+    const allEdges = Array.from(new Set([...v1Edges, ...v2Edges]));
+    const violationEdge = fx.expected_ci_diff.boundary_violation_path.join('->');
+
+    const edgeRows = allEdges
+      .map((edgeKey) => {
+        const [from, to] = edgeKey.split('->');
+        const inV1 = v1Edges.has(edgeKey);
+        const inV2 = v2Edges.has(edgeKey);
+        const isViolation = edgeKey === violationEdge;
+        const badge = isViolation
+          ? isRu
+            ? 'НАРУШЕНИЕ ГРАНИЦЫ'
+            : 'BOUNDARY VIOLATION'
+          : !inV1 && inV2
+            ? isRu
+              ? '+ ДОБАВЛЕНО'
+              : '+ ADDED'
+            : inV1 && !inV2
+              ? isRu
+                ? '− УДАЛЕНО'
+                : '− REMOVED'
+              : isRu
+                ? 'БЕЗ ИЗМЕНЕНИЙ'
+                : 'UNCHANGED';
+        const cls = isViolation
+          ? 'diff-row is-violation'
+          : !inV1 && inV2
+            ? 'diff-row is-added'
+            : inV1 && !inV2
+              ? 'diff-row is-removed'
+              : 'diff-row';
+        return `<li class="${cls}"><code>${escapeHtml(from)} → ${escapeHtml(to)}</code><span class="diff-badge">${badge}</span></li>`;
+      })
+      .join('');
+
+    const rulesHtml = `
+      <ul class="diff-rules">
+        <li>
+          <strong>${isRu ? 'Доменные крейты' : 'Domain crates'}:</strong>
+          <code>${escapeHtml(fx.policy.domain_crates.join(', '))}</code>
+        </li>
+        <li>
+          <strong>${isRu ? 'Запрещённые зависимости домена' : 'Forbidden domain dependencies'}:</strong>
+          <code>${escapeHtml(fx.policy.forbidden_domain_deps.join(', '))}</code>
+        </li>
+        <li>
+          <strong>${isRu ? 'Топология хранения (v1 → v2)' : 'Execution topology (v1 → v2)'}:</strong>
+          <code>${escapeHtml(fx.expected_ci_diff.topology_storage_change)}</code>
+        </li>
+      </ul>`;
+
+    const violationsHtml = `
+      <div class="diff-violation-box">
+        <h4>${isRu ? '1. Нарушение границы домена (X05)' : '1. Domain Boundary Violation (X05)'}</h4>
+        <p>${
+          isRu
+            ? `Крейт домена получил запрещённую зависимость по пути: `
+            : `Domain crate introduced a forbidden dependency path: `
+        }<code>${escapeHtml(fx.expected_ci_diff.boundary_violation_path.join(' → '))}</code></p>
+        <h4>${isRu ? '2. Ломающее изменение контракта (X07)' : '2. Breaking Contract Change (X07)'}</h4>
+        <p>${
+          isRu
+            ? `Владелец `
+            : `Owner `
+        }<code>${escapeHtml(fx.expected_ci_diff.breaking_contract_owner)}</code>: <code>${escapeHtml(
+          fx.expected_ci_diff.breaking_kinds.join(', ')
+        )}</code> (${
+          isRu ? 'затронутые потребители' : 'affected consumers'
+        }: <code>${escapeHtml(fx.expected_ci_diff.breaking_consumers.join(', '))}</code>)</p>
+      </div>`;
+
+    page!.className = 'arch-diff-page';
+    page!.innerHTML = `
+      <section class="arch-diff-shell">
+        <header class="arch-diff-head">
+          <p class="arch-stamp">${isRu ? 'CI-ПРОВЕРЯЕМЫЙ DIFF · X13' : 'CI-VERIFIED DIFF · X13'}</p>
+          <h1>${escapeHtml(fx.title[locale])}</h1>
+          <p class="arch-diff-source">${
+            isRu
+              ? 'Построено напрямую из того же JSON-файла, который проверяется в CI'
+              : 'Rendered directly from the exact JSON fixture verified in CI'
+          }: <code>${escapeHtml(fx.source_path)}</code></p>
+        </header>
+        <div class="arch-diff-grid">
+          <article class="arch-diff-card">
+            <h3>${escapeHtml(fx.v1.label)} → ${escapeHtml(fx.v2.label)}</h3>
+            <ul class="diff-edges">${edgeRows}</ul>
+          </article>
+          <article class="arch-diff-card">
+            <h3>${isRu ? 'Правила и место нарушения' : 'Rules & Violation Location'}</h3>
+            ${rulesHtml}
+            ${violationsHtml}
+          </article>
+        </div>
+      </section>
+    `;
+  }
+
   function render() {
     setAutoplay(false);
     syncLocaleHashLinks();
@@ -834,6 +938,8 @@ export function mountArchitecture(locale: Locale) {
       renderApproachesView();
     } else if (section === 'ledger') {
       renderLedgerView();
+    } else if (section === 'diff') {
+      renderDiffView();
     } else {
       renderWorkspace();
     }

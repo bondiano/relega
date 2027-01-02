@@ -1,0 +1,136 @@
+{
+  "fixture_version": 1,
+  "source_path": "docs/architecture/fixtures/atlas-arch-diff-v1-v2.json",
+  "title": {
+    "en": "Synthetic Architecture Diff: Support Platform v1 (Clean) -> v2 (Boundary & Contract Regressions)",
+    "ru": "Синтетическая разница архитектур: Платформа поддержки v1 (чистая) -> v2 (нарушения границ и контрактов)"
+  },
+  "policy": {
+    "domain_crates": ["support-domain"],
+    "forbidden_domain_deps": ["relega-slack", "relega-discord", "relega-telegram-client"],
+    "allowed_adapter_crates": ["support-adapter"]
+  },
+  "v1": {
+    "label": "v1 (main · CI PASS)",
+    "crate_edges": [
+      ["support-domain", "relega-core"],
+      ["support-adapter", "support-domain"],
+      ["support-adapter", "relega-slack"],
+      ["support-adapter", "relega-discord"],
+      ["support-adapter", "relega-telegram-client"]
+    ],
+    "topology": {
+      "deployment_name": "v1-local-sqlite",
+      "app_name": "support_platform",
+      "bindings": [
+        {
+          "owner_name": "support.case",
+          "partition_key": "case_id",
+          "storage_tier": "local_sqlite",
+          "store_instance_id": "sqlite-main",
+          "read_strategy": "read_your_writes_primary",
+          "atomicity_boundary": "single_store_multi_entity"
+        }
+      ],
+      "atomic_operations": []
+    },
+    "contracts": {
+      "app_name": "support_platform",
+      "owners": [
+        {
+          "owner_name": "support.case",
+          "partition_key": "case_id",
+          "consumers": ["support-adapter", "observer-ui"],
+          "commands": [
+            {
+              "name": "AssignOperator",
+              "schema_version": 1,
+              "fields": [
+                { "name": "case_id", "field_type": "String", "required": true },
+                { "name": "operator_id", "field_type": "String", "required": true }
+              ]
+            }
+          ],
+          "events": [
+            {
+              "name": "OperatorAssigned",
+              "schema_version": 1,
+              "fields": [
+                { "name": "case_id", "field_type": "String", "required": true },
+                { "name": "operator_id", "field_type": "String", "required": true }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "v2": {
+    "label": "v2 (PR #418 · CI FAIL)",
+    "crate_edges": [
+      ["support-domain", "relega-core"],
+      ["support-domain", "relega-slack"],
+      ["support-adapter", "support-domain"],
+      ["support-adapter", "relega-discord"],
+      ["support-adapter", "relega-telegram-client"]
+    ],
+    "topology": {
+      "deployment_name": "v2-prod-cluster",
+      "app_name": "support_platform",
+      "bindings": [
+        {
+          "owner_name": "support.case",
+          "partition_key": "tenant_case_id",
+          "storage_tier": "cluster_quorum",
+          "store_instance_id": "cluster-support",
+          "read_strategy": "linearizable_read_index",
+          "atomicity_boundary": "single_entity_transaction"
+        }
+      ],
+      "atomic_operations": []
+    },
+    "contracts": {
+      "app_name": "support_platform",
+      "owners": [
+        {
+          "owner_name": "support.case",
+          "partition_key": "tenant_case_id",
+          "consumers": ["support-adapter", "observer-ui"],
+          "commands": [
+            {
+              "name": "AssignOperator",
+              "schema_version": 1,
+              "fields": [
+                { "name": "case_id", "field_type": "String", "required": true },
+                { "name": "priority_note", "field_type": "Option<String>", "required": false }
+              ]
+            }
+          ],
+          "events": [
+            {
+              "name": "OperatorAssigned",
+              "schema_version": 1,
+              "fields": [
+                { "name": "case_id", "field_type": "String", "required": true },
+                { "name": "operator_id", "field_type": "String", "required": true }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "expected_ci_diff": {
+    "added_edges": [
+      ["support-domain", "relega-slack"]
+    ],
+    "removed_edges": [
+      ["support-adapter", "relega-slack"]
+    ],
+    "boundary_violation_path": ["support-domain", "relega-slack"],
+    "topology_storage_change": "LocalSqlite -> ClusterQuorum",
+    "breaking_contract_owner": "support.case",
+    "breaking_consumers": ["support-adapter", "observer-ui"],
+    "breaking_kinds": ["PartitionKeyChanged", "FieldRemoved"]
+  }
+}

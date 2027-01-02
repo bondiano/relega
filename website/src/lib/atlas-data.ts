@@ -1,4 +1,7 @@
 import type { Locale } from './site';
+import atlasDiffFixture from '../../../docs/architecture/fixtures/atlas-arch-diff-v1-v2.json';
+
+export const ARCH_DIFF_FIXTURE = atlasDiffFixture;
 
 export interface ArchLayer {
   id: 'channels' | 'runtime' | 'core' | 'cluster';
@@ -219,6 +222,7 @@ export const ARCH_DATA: Record<Locale, ArchLocaleBundle> = {
       ['approaches', '02', 'Подходы и инварианты', 'Подходы'],
       ['ledger', '03', 'Транзакционные акторы', 'Транзакции'],
       ['flows', '04', 'Прикладные сценарии', 'Сценарии'],
+      ['diff', '05', 'Разница архитектур', 'Diff'],
     ],
     ui: {
       homeStamp: 'ИНЖЕНЕРНЫЙ РАЗБОР · RELEGA CORE',
@@ -675,6 +679,7 @@ let actions: Vec<Action> = replica.step(Event::Received { from: peer, message: m
       ['approaches', '02', 'Approaches & Invariants', 'Approaches'],
       ['ledger', '03', 'Transactional Actors', 'Ledgers'],
       ['flows', '04', 'Applied Scenarios', 'Flows'],
+      ['diff', '05', 'Architecture Diff', 'Diff'],
     ],
     ui: {
       homeStamp: 'ENGINEERING BREAKDOWN · RELEGA CORE',
