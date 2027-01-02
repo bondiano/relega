@@ -38,14 +38,15 @@ use crate::audit::AuditLog;
 use crate::backend::{
     ActorBackend, AgentInspectBackend, BackendError, ChannelsInspectBackend, ClusterBackend,
     ClusterNodeBackend, DurableBackend, DurableHostBackend, RegistryActors, RegistryBackend,
+    SupportDeliveryInspectBackend,
 };
 use crate::codec::{InspectCodec, InspectKey};
 use crate::reproducer::export_cluster_reproducer;
 use crate::wire::{
-    AgentForkRequestWire, CompactShardRequest, ErrorResponse, HitlDecisionRequestWire,
-    InjectEventRequest, NodeSummaryResponse, PatchStateRequest, ReconcileEffectRequest,
-    ReconfigureVotersRequest, ResetStateRequest, RetryHeadRequest, RuntimeEventWire, TapEventWire,
-    TriggerSyncRequest,
+    AgentForkRequestWire, CaseDeliveryRetryRequestWire, CompactShardRequest, ErrorResponse,
+    HitlDecisionRequestWire, InjectEventRequest, NodeSummaryResponse, PatchStateRequest,
+    ReconcileEffectRequest, ReconfigureVotersRequest, ResetStateRequest, RetryHeadRequest,
+    RuntimeEventWire, TapEventWire, TriggerSyncRequest,
 };
 
 const MAX_ADMIN_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -154,6 +155,7 @@ struct InspectState {
     cluster: Option<Arc<dyn ClusterBackend>>,
     agent: Option<Arc<dyn AgentInspectBackend>>,
     channels: Option<Arc<dyn ChannelsInspectBackend>>,
+    support_delivery: Option<Arc<dyn SupportDeliveryInspectBackend>>,
     audit: AuditLog,
 }
 
@@ -213,6 +215,7 @@ impl InspectHost {
                 cluster: None,
                 agent: None,
                 channels: None,
+                support_delivery: None,
                 audit,
             }),
         }
@@ -249,6 +252,18 @@ impl InspectHost {
     pub fn with_channels(mut self, backend: Arc<dyn ChannelsInspectBackend>) -> Self {
         let state = Arc::make_mut_or_clone(&mut self.state);
         state.channels = Some(backend);
+        self
+    }
+
+    /// Attach a decoupled [`SupportDeliveryInspectBackend`] so `/_relega/support/*` routes
+    /// expose per-case delivery status, role-filtered queues, PII-free metrics, and safe retries (`M11`).
+    #[must_use]
+    pub fn with_support_delivery(
+        mut self,
+        backend: Arc<dyn SupportDeliveryInspectBackend>,
+    ) -> Self {
+        let state = Arc::make_mut_or_clone(&mut self.state);
+        state.support_delivery = Some(backend);
         self
     }
 
@@ -306,6 +321,12 @@ impl InspectHost {
             .route("/_relega/agents/{run_id}/hitl", post(handle_agent_hitl))
             .route("/_relega/agents/{run_id}/fork", post(handle_agent_fork))
             .route("/_relega/channels", get(handle_channels_snapshot))
+            .route(
+                "/_relega/support/cases/{org_id}/{case_id}",
+                get(handle_support_case_snapshot),
+            )
+            .route("/_relega/support/metrics", get(handle_support_metrics))
+            .route("/_relega/support/retry", post(handle_support_retry))
             .with_state(Arc::clone(&self.state))
     }
 
@@ -380,6 +401,7 @@ impl ArcMutHelper for Arc<InspectState> {
                 cluster: arc.cluster.clone(),
                 agent: arc.agent.clone(),
                 channels: arc.channels.clone(),
+                support_delivery: arc.support_delivery.clone(),
                 audit: AuditLog::new(arc.config.audit_capacity),
             };
             *arc = Arc::new(cloned);
@@ -1586,6 +1608,97 @@ async fn handle_channels_snapshot(
     };
     let snap = channels.snapshot().await;
     json_response(StatusCode::OK, &snap)
+}
+
+#[derive(Deserialize)]
+struct SupportRoleQuery {
+    #[serde(default)]
+    role: Option<String>,
+}
+
+async fn handle_support_case_snapshot(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+    Path((org_id, case_id)): Path<(String, String)>,
+    Query(query): Query<SupportRoleQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(support) = &state.support_delivery else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "support_delivery_not_configured",
+            "no SupportDeliveryInspectBackend attached to this InspectHost",
+        );
+    };
+    let role = query.role.as_deref().unwrap_or("client");
+    match support.case_snapshot(&org_id, &case_id, role).await {
+        Ok(snap) => json_response(StatusCode::OK, &snap),
+        Err(err) => error_response(StatusCode::NOT_FOUND, "support_case_error", &err),
+    }
+}
+
+async fn handle_support_metrics(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(support) = &state.support_delivery else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "support_delivery_not_configured",
+            "no SupportDeliveryInspectBackend attached to this InspectHost",
+        );
+    };
+    let metrics = support.metrics().await;
+    json_response(StatusCode::OK, &metrics)
+}
+
+async fn handle_support_retry(
+    State(state): State<Arc<InspectState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(support) = &state.support_delivery else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "support_delivery_not_configured",
+            "no SupportDeliveryInspectBackend attached to this InspectHost",
+        );
+    };
+    let req: CaseDeliveryRetryRequestWire = match parse_json_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let target = format!("{}:{}:{}", req.org_id, req.case_id, req.binding_id);
+    if let Err(resp) = check_mutations_allowed(&state, "support_retry", &target) {
+        return resp;
+    }
+    match support.retry_or_reconcile(req).await {
+        Ok(resp) => {
+            state
+                .audit
+                .record("support_retry", &target, None, "ok", resp.detail.clone());
+            json_response(StatusCode::OK, &resp)
+        }
+        Err(err) => {
+            state
+                .audit
+                .record("support_retry", &target, None, "error", err.clone());
+            let status = if err.contains("unauthorized") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, "support_retry_error", &err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -15,6 +15,7 @@
 
 use std::fmt::{Display, Write as _};
 use std::future::Future;
+use std::slice;
 use std::sync::Arc;
 
 #[cfg(feature = "discord-webhook")]
@@ -53,8 +54,8 @@ use crate::channel::{ChannelPeer, OmniChannel};
 use crate::event::OmniCommandSpec;
 use crate::i18n::OmniI18n;
 use crate::runtime::{
-    OmniActor, OmniFuture, OmniPushSink, OmniReply, OmniRuntime, discord_event_from_interaction,
-    discord_event_from_message, discord_event_from_reaction,
+    OmniActor, OmniFuture, OmniPushSink, OmniReply, OmniRuntime, PushDeliveryStatus,
+    discord_event_from_interaction, discord_event_from_message, discord_event_from_reaction,
 };
 use crate::stream::OmniStreamSpec;
 use crate::ui::{OmniAttachment, OmniMediaSource};
@@ -507,6 +508,85 @@ where
             deliver_discord_channel_replies(&self.client, ChannelId::new(channel_id), replies)
                 .await
                 .map_err(|err| err.to_string())
+        })
+    }
+
+    fn deliver_push_receipt<'a>(
+        &'a self,
+        peer: &'a ChannelPeer,
+        replies: &'a [OmniReply],
+    ) -> OmniFuture<'a, PushDeliveryStatus> {
+        Box::pin(async move {
+            // Strictly target `peer.thread_id` when bound to a thread; NEVER fall back to a
+            // parent/general channel if the thread is deleted or archived (M10).
+            let target_raw = peer.thread_id.as_deref().unwrap_or(&peer.conversation_id);
+            let channel_id: u64 = match target_raw.parse() {
+                Ok(id) => id,
+                Err(err) => {
+                    return PushDeliveryStatus::Failed {
+                        error: format!("invalid Discord target `{target_raw}`: {err}"),
+                        retryable: false,
+                    };
+                }
+            };
+            let target = ChannelId::new(channel_id);
+            let mut last_msg_id: Option<String> = None;
+            for reply in replies {
+                let res = match reply {
+                    OmniReply::Text { text, .. } | OmniReply::Notice { text, .. } => {
+                        let req = MessageCreateRequest {
+                            content: Some(text.to_discord_markdown()),
+                            ..MessageCreateRequest::default()
+                        };
+                        self.client
+                            .execute(CreateMessage::new(target, req))
+                            .await
+                            .map(|msg| Some(msg.0.id.to_string()))
+                    }
+                    OmniReply::Screen(screen) => {
+                        let req = MessageCreateRequest {
+                            components: Some(screen.render_discord_v2()),
+                            flags: Some(i64::from(MessageFlags::IS_COMPONENTS_V2.bits())),
+                            ..MessageCreateRequest::default()
+                        };
+                        self.client
+                            .execute(CreateMessage::new(target, req))
+                            .await
+                            .map(|msg| Some(msg.0.id.to_string()))
+                    }
+                    OmniReply::Form(_) | OmniReply::Attachment { .. } | OmniReply::Stream(_) => {
+                        deliver_discord_channel_replies(
+                            &self.client,
+                            target,
+                            slice::from_ref(reply),
+                        )
+                        .await
+                        .map(|()| None)
+                    }
+                };
+                match res {
+                    Ok(Some(id)) => last_msg_id = Some(id),
+                    Ok(None) => {}
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let permanent = matches!(
+                            err,
+                            ClientError::Api(ref api)
+                                if matches!(api.code, Some(10003 | 50001 | 50013 | 50083))
+                                    || api.status == 404
+                                    || api.status == 403
+                        );
+                        return PushDeliveryStatus::Failed {
+                            error: msg,
+                            retryable: !permanent,
+                        };
+                    }
+                }
+            }
+            PushDeliveryStatus::Delivered {
+                remote_message_id: last_msg_id,
+                remote_thread_id: peer.thread_id.clone(),
+            }
         })
     }
 }

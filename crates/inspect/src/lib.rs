@@ -14,7 +14,9 @@ pub mod reproducer;
 mod server;
 pub mod wire;
 
-pub use backend::{AgentInspectBackend, ChannelsInspectBackend, InspectFuture};
+pub use backend::{
+    AgentInspectBackend, ChannelsInspectBackend, InspectFuture, SupportDeliveryInspectBackend,
+};
 pub use codec::{
     InspectCodec, InspectKey, JsonInspectCodec, ReadOnlyJsonCodec, apply_json_merge_patch,
     redact_sensitive_keys,

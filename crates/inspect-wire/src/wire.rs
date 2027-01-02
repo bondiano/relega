@@ -1,6 +1,8 @@
 //! JSON wire data-transfer objects shared between `relega-inspect` servers and
 //! clients such as the `relega-observer` TUI and browser WASM builds.
 
+use std::collections::BTreeMap;
+
 use relega_storage::ReconcileAction;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -650,4 +652,114 @@ pub struct ChannelsSnapshotWire {
     pub durable_enabled: bool,
     /// True when backed by `ClusterNode`.
     pub cluster_enabled: bool,
+}
+
+/// Safe operator actions available for one support-case delivery queue entry (`M11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseDeliveryActionWire {
+    /// Re-run delivery for a failed/retryable binding entry.
+    RetryFailed,
+    /// Confirm an `Unknown` delivery landed on the remote platform.
+    ReconcileConfirmDelivered,
+    /// Re-queue an `Unknown` delivery after confirming absence on the remote platform.
+    ReconcileRequeue,
+    /// Mark an `Unknown` delivery permanently failed.
+    ReconcileMarkFailed,
+}
+
+/// Per-recipient delivery status row displayed in Observer for one support case (`M11`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseDeliveryRowWire {
+    /// Owning organization identifier.
+    pub org_id: String,
+    /// Support case identifier.
+    pub case_id: String,
+    /// Durable inbox/event sequence number.
+    pub event_seq: u64,
+    /// Outbox index within `event_seq`.
+    pub effect_index: usize,
+    /// Canonical case message ID.
+    pub message_id: String,
+    /// Target binding identifier.
+    pub binding_id: String,
+    /// Target platform channel (`telegram`, `discord`, `web`, `slack`, ...).
+    pub channel: String,
+    /// Outbox queue status (`pending`, `claimed`, `delivered`, `failed`, `unknown`).
+    pub queue_status: String,
+    /// Authoritative remote receipt / message ID when confirmed delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    /// Number of unfinished events queued on this recipient binding.
+    pub lag_events: u64,
+    /// Delivery attempts recorded so far.
+    pub attempts: u32,
+    /// Redacted safe diagnostic error without message text or credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_error: Option<String>,
+    /// Visibility scope (`external_client` or `internal_staff`).
+    pub visibility: String,
+    /// Actions allowed for the inspecting viewer's role.
+    #[serde(default)]
+    pub available_actions: Vec<CaseDeliveryActionWire>,
+    /// Optional content preview strictly omitted (`None`) when hidden from the viewer's role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_redacted: Option<String>,
+}
+
+/// Aggregate support-delivery metrics strictly free of message text and personal IDs (`M11`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseDeliveryMetricsWire {
+    /// Total inspected cases.
+    pub total_cases: usize,
+    /// Total pending/claimed delivery jobs.
+    pub pending_deliveries: usize,
+    /// Total confirmed deliveries.
+    pub delivered_total: usize,
+    /// Total failed deliveries.
+    pub failed_total: usize,
+    /// Total ambiguous `Unknown` deliveries awaiting reconciliation.
+    pub unknown_total: usize,
+    /// Maximum queue lag observed across recipient bindings.
+    pub max_lag_events: u64,
+    /// Count of failed/unknown deliveries grouped strictly by channel tag (zero text, zero personal IDs).
+    #[serde(default)]
+    pub per_channel_failed: BTreeMap<String, usize>,
+}
+
+/// Role-filtered delivery status snapshot for one support case (`M11`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseDeliverySnapshotWire {
+    /// Organization ID.
+    pub org_id: String,
+    /// Case ID.
+    pub case_id: String,
+    /// Role used to filter visibility and actions (`client`, `operator`, `engineer`).
+    pub viewer_role: String,
+    /// Visible delivery rows for `viewer_role`.
+    pub rows: Vec<CaseDeliveryRowWire>,
+    /// Aggregate metrics (zero text, zero personal IDs).
+    pub metrics: CaseDeliveryMetricsWire,
+}
+
+/// Request body for `POST /_relega/support/retry` (`M11`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseDeliveryRetryRequestWire {
+    /// Owning organization ID.
+    pub org_id: String,
+    /// Support case ID.
+    pub case_id: String,
+    /// Calling operator role (`operator` or `system` required).
+    pub viewer_role: String,
+    /// Target binding ID to retry or reconcile.
+    pub binding_id: String,
+    /// Durable outbox effect sequence number.
+    pub effect_seq: u64,
+    /// Durable outbox effect index.
+    pub effect_index: usize,
+    /// Action to execute.
+    pub action: CaseDeliveryActionWire,
+    /// Optional authoritative remote message ID when confirming `Unknown` delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_message_id: Option<String>,
 }

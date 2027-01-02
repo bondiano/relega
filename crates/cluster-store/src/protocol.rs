@@ -724,6 +724,9 @@ pub enum DurableLogOp {
         /// Optional visibility lease in milliseconds for idempotent effect re-claims.
         #[serde(default)]
         claim_lease_ms: u64,
+        /// Optional recipient `target` filter isolating per-binding outbox lanes (`M08`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_filter: Option<String>,
     },
     /// Mark a claimed outbox effect delivered.
     MarkEffectDelivered {
@@ -768,6 +771,13 @@ pub enum DurableLogOp {
         id: DurableEffectId,
         /// Operator decision.
         action: ReconcileAction,
+        /// Operator authorization flag.
+        authorized: bool,
+    },
+    /// Operator-authorized manual retry of a single `Failed` or backed-off `Pending` effect.
+    ManualRetryEffect {
+        /// Effect identifier.
+        id: DurableEffectId,
         /// Operator authorization flag.
         authorized: bool,
     },

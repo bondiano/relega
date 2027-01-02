@@ -611,6 +611,20 @@ pub trait DurableHost: Send + Sync {
         owner_epoch: u64,
     ) -> impl Future<Output = Result<Option<OutboxRecord>, DurableError>> + Send;
 
+    /// Persist a fenced pre-send `Effect claim` strictly for the head unresolved effect of
+    /// `(address, target)` so rate-limits, latency, or `Unknown` states on one recipient queue
+    /// never block independent recipient queues (`M08`).
+    fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> impl Future<Output = Result<Option<OutboxRecord>, DurableError>> + Send {
+        let _ = target;
+        self.claim_next_effect(address, owner_id, owner_epoch)
+    }
+
     /// Confirm delivery of a claimed outbox effect under fenced authority.
     fn mark_effect_delivered(
         &self,
@@ -646,6 +660,24 @@ pub trait DurableHost: Send + Sync {
         action: ReconcileAction,
         authorized: bool,
     ) -> impl Future<Output = Result<EffectStatus, DurableError>> + Send;
+
+    /// Operator-authorized manual retry of a single `Failed` or backed-off `Pending` outbox
+    /// effect, resetting `status = Pending`, `attempts = 0`, and `next_retry_ms = 0` (`M11`).
+    ///
+    /// Strictly refuses `Unknown` effects (`BlockedByUnknown`) so ambiguous sends always go
+    /// through explicit [`Self::reconcile_unknown`].
+    fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> impl Future<Output = Result<EffectStatus, DurableError>> + Send {
+        let _ = (id, authorized);
+        async {
+            Err(DurableError::InvalidArgument(String::from(
+                "manual_retry_effect unsupported by backend",
+            )))
+        }
+    }
 
     /// List all outbox effects for `address` in permanent `(seq, idx)` order.
     fn outbox_for(
@@ -1162,6 +1194,28 @@ impl<C: Clock> MemoryDurableHost<C> {
         owner_id: &str,
         owner_epoch: u64,
     ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect_filtered(address, None, owner_id, owner_epoch)
+    }
+
+    /// Claim the head unresolved outbox effect matching `target` for `address` under fenced
+    /// authority, isolating independent recipient queues (`M08`).
+    pub fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect_filtered(address, Some(target), owner_id, owner_epoch)
+    }
+
+    fn claim_next_effect_filtered(
+        &self,
+        address: &str,
+        target_filter: Option<&str>,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let actor = guard.actors.get(address).ok_or(DurableError::StaleOwner)?;
@@ -1171,10 +1225,10 @@ impl<C: Clock> MemoryDurableHost<C> {
         let Some(list) = guard.outbox.get_mut(address) else {
             return Ok(None);
         };
-        let Some(rec) = list
-            .iter_mut()
-            .find(|e| !matches!(e.status, EffectStatus::Delivered | EffectStatus::Failed))
-        else {
+        let Some(rec) = list.iter_mut().find(|e| {
+            target_filter.is_none_or(|t| e.target == t)
+                && !matches!(e.status, EffectStatus::Delivered | EffectStatus::Failed)
+        }) else {
             return Ok(None);
         };
         if rec.status == EffectStatus::Unknown {
@@ -1322,6 +1376,33 @@ impl<C: Clock> MemoryDurableHost<C> {
         };
         rec.next_retry_ms = 0;
         Ok(rec.status)
+    }
+
+    /// Operator-authorized manual retry of a single `Failed` or backed-off `Pending` effect.
+    pub fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        if !authorized {
+            return Err(DurableError::Unauthorized);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let rec = guard
+            .outbox
+            .get_mut(&id.address)
+            .and_then(|l| l.iter_mut().find(|e| &e.id == id))
+            .ok_or(DurableError::NotFound)?;
+        match rec.status {
+            EffectStatus::Failed | EffectStatus::Pending => {
+                rec.status = EffectStatus::Pending;
+                rec.attempts = 0;
+                rec.next_retry_ms = 0;
+                Ok(EffectStatus::Pending)
+            }
+            EffectStatus::Unknown => Err(DurableError::BlockedByUnknown(rec.id.clone())),
+            EffectStatus::Delivered | EffectStatus::Claimed => Err(DurableError::Conflict),
+        }
     }
 
     /// List all outbox effects for `address` in `(seq, idx)` order.
@@ -2272,6 +2353,16 @@ impl<C: Clock> DurableHost for MemoryDurableHost<C> {
         self.claim_next_effect(address, owner_id, owner_epoch)
     }
 
+    async fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect_for_target(address, target, owner_id, owner_epoch)
+    }
+
     async fn mark_effect_delivered(
         &self,
         id: &DurableEffectId,
@@ -2317,6 +2408,14 @@ impl<C: Clock> DurableHost for MemoryDurableHost<C> {
         authorized: bool,
     ) -> Result<EffectStatus, DurableError> {
         self.reconcile_unknown(id, action, authorized)
+    }
+
+    async fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        self.manual_retry_effect(id, authorized)
     }
 
     async fn outbox_for(&self, address: &str) -> Result<Vec<OutboxRecord>, DurableError> {
@@ -2541,6 +2640,13 @@ trait ErasedDurableHost: Send + Sync {
         owner_id: &'a str,
         owner_epoch: u64,
     ) -> BoxFuture<'a, Result<Option<OutboxRecord>, DurableError>>;
+    fn claim_next_effect_for_target<'a>(
+        &'a self,
+        address: &'a str,
+        target: &'a str,
+        owner_id: &'a str,
+        owner_epoch: u64,
+    ) -> BoxFuture<'a, Result<Option<OutboxRecord>, DurableError>>;
     fn mark_effect_delivered<'a>(
         &'a self,
         id: &'a DurableEffectId,
@@ -2567,6 +2673,11 @@ trait ErasedDurableHost: Send + Sync {
         &'a self,
         id: &'a DurableEffectId,
         action: ReconcileAction,
+        authorized: bool,
+    ) -> BoxFuture<'a, Result<EffectStatus, DurableError>>;
+    fn manual_retry_effect<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
         authorized: bool,
     ) -> BoxFuture<'a, Result<EffectStatus, DurableError>>;
     fn outbox_for<'a>(
@@ -2769,6 +2880,22 @@ impl<H: DurableHost> ErasedDurableHost for H {
         ))
     }
 
+    fn claim_next_effect_for_target<'a>(
+        &'a self,
+        address: &'a str,
+        target: &'a str,
+        owner_id: &'a str,
+        owner_epoch: u64,
+    ) -> BoxFuture<'a, Result<Option<OutboxRecord>, DurableError>> {
+        Box::pin(DurableHost::claim_next_effect_for_target(
+            self,
+            address,
+            target,
+            owner_id,
+            owner_epoch,
+        ))
+    }
+
     fn mark_effect_delivered<'a>(
         &'a self,
         id: &'a DurableEffectId,
@@ -2826,6 +2953,14 @@ impl<H: DurableHost> ErasedDurableHost for H {
         authorized: bool,
     ) -> BoxFuture<'a, Result<EffectStatus, DurableError>> {
         Box::pin(DurableHost::reconcile_unknown(self, id, action, authorized))
+    }
+
+    fn manual_retry_effect<'a>(
+        &'a self,
+        id: &'a DurableEffectId,
+        authorized: bool,
+    ) -> BoxFuture<'a, Result<EffectStatus, DurableError>> {
+        Box::pin(DurableHost::manual_retry_effect(self, id, authorized))
     }
 
     fn outbox_for<'a>(
@@ -3154,6 +3289,18 @@ impl DurableHost for DynDurableHost {
             .await
     }
 
+    async fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.inner
+            .claim_next_effect_for_target(address, target, owner_id, owner_epoch)
+            .await
+    }
+
     async fn mark_effect_delivered(
         &self,
         id: &DurableEffectId,
@@ -3205,6 +3352,14 @@ impl DurableHost for DynDurableHost {
         authorized: bool,
     ) -> Result<EffectStatus, DurableError> {
         self.inner.reconcile_unknown(id, action, authorized).await
+    }
+
+    async fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        self.inner.manual_retry_effect(id, authorized).await
     }
 
     async fn outbox_for(&self, address: &str) -> Result<Vec<OutboxRecord>, DurableError> {

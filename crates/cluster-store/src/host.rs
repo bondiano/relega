@@ -982,6 +982,36 @@ impl<C: Clock> DurableHost for ClusterDurableHost<C> {
                     owner_epoch,
                     now_ms: self.clock.now_ms(),
                     claim_lease_ms: self.effect_claim_lease_ms,
+                    target_filter: None,
+                },
+            )
+            .await?
+        {
+            DurableReply::OptOutbox(opt) => Ok(opt),
+            _ => Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                "unexpected reply for ClaimNextEffect",
+            ))),
+        }
+    }
+
+    async fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        match self
+            .propose_for_key(
+                address,
+                DurableLogOp::ClaimNextEffect {
+                    address: address.to_owned(),
+                    owner_id: owner_id.to_owned(),
+                    owner_epoch,
+                    now_ms: self.clock.now_ms(),
+                    claim_lease_ms: self.effect_claim_lease_ms,
+                    target_filter: Some(target.to_owned()),
                 },
             )
             .await?
@@ -1087,6 +1117,29 @@ impl<C: Clock> DurableHost for ClusterDurableHost<C> {
             _ => Err(DurableError::Storage(StorageError::backend(
                 BackendErrorKind::Corruption,
                 "unexpected reply for ReconcileUnknown",
+            ))),
+        }
+    }
+
+    async fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        match self
+            .propose_for_key(
+                &id.address,
+                DurableLogOp::ManualRetryEffect {
+                    id: id.clone(),
+                    authorized,
+                },
+            )
+            .await?
+        {
+            DurableReply::EffectStatus(st) => Ok(st),
+            _ => Err(DurableError::Storage(StorageError::backend(
+                BackendErrorKind::Corruption,
+                "unexpected reply for ManualRetryEffect",
             ))),
         }
     }

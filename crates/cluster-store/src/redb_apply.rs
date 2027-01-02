@@ -606,9 +606,11 @@ fn apply_op_inner(
             owner_epoch,
             now_ms,
             claim_lease_ms,
+            target_filter,
         } => apply_claim_next_effect(
             wtx,
             &address,
+            target_filter.as_deref(),
             &owner_id,
             owner_epoch,
             now_ms,
@@ -711,6 +713,24 @@ fn apply_op_inner(
             save_outbox_entry_wtx(wtx, &rec)?;
             refresh_dirty_flags(wtx, &id.address)?;
             Ok(DurableReply::EffectStatus(st))
+        }
+        DurableLogOp::ManualRetryEffect { id, authorized } => {
+            if !authorized {
+                return Err(WireDurableError::Unauthorized);
+            }
+            let mut rec = load_outbox_entry_wtx(wtx, &id)?.ok_or(WireDurableError::NotFound)?;
+            match rec.status {
+                EffectStatus::Failed | EffectStatus::Pending => {
+                    rec.status = EffectStatus::Pending;
+                    rec.attempts = 0;
+                    rec.next_retry_ms = 0;
+                    save_outbox_entry_wtx(wtx, &rec)?;
+                    refresh_dirty_flags(wtx, &id.address)?;
+                    Ok(DurableReply::EffectStatus(EffectStatus::Pending))
+                }
+                EffectStatus::Unknown => Err(WireDurableError::BlockedByUnknown(rec.id)),
+                EffectStatus::Delivered | EffectStatus::Claimed => Err(WireDurableError::Conflict),
+            }
         }
         DurableLogOp::ConfirmSourceOffset {
             source_stream,
@@ -1551,6 +1571,7 @@ fn apply_complete_turn_guarded(
 fn apply_claim_next_effect(
     wtx: &WriteTransaction,
     address: &str,
+    target_filter: Option<&str>,
     owner_id: &str,
     owner_epoch: u64,
     now_ms: u64,
@@ -1569,6 +1590,9 @@ fn apply_claim_next_effect(
         {
             let (_, v) = row.map_err(db_err)?;
             let rec: OutboxRecord = serde_json::from_slice(v.value()).map_err(db_err)?;
+            if target_filter.is_some_and(|t| rec.target != t) {
+                continue;
+            }
             if !matches!(rec.status, EffectStatus::Delivered | EffectStatus::Failed) {
                 found = Some(rec);
                 break;

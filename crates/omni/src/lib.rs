@@ -41,7 +41,7 @@ pub use event::{
 pub use form::{FormOrigin, FormValidationError, OmniFormSpec, PendingFormState};
 pub use i18n::OmniI18n;
 #[cfg(feature = "inspect")]
-pub use inspect_bridge::OmniChannelsInspectAdapter;
+pub use inspect_bridge::{OmniChannelsInspectAdapter, OmniSupportInspectAdapter};
 pub use relega_core::bot::Provides;
 pub use relega_core::router::{Grant, Res};
 pub use relega_core::scope::TurnScope;
@@ -58,10 +58,11 @@ pub use runtime::{
 };
 pub use stream::{OmniStreamCollector, OmniStreamConfig, OmniStreamFrame, OmniStreamSpec};
 pub use support::{
-    CaseMessage, CaseStatus, DeliveryJob, DeliveryStepOutcome, ReconcileDeliveryAction,
-    RemoteCopyLink, RemoteLookupKey, RemoteMessageRef, SupportCase, SupportCaseHost,
-    SupportCommand, SupportDeliveryMeta, SupportDeliveryWorker, SupportEvent, SupportHostError,
-    SupportRejection, SupportSubmitOutcome,
+    CaseMessage, CaseStatus, DeliveryJob, DeliveryStepOutcome, DiscordThreadBinding,
+    DiscordThreadRouter, ReconcileDeliveryAction, RemoteCopyLink, RemoteLookupKey,
+    RemoteMessageRef, SupportCase, SupportCaseHost, SupportCommand, SupportDeliveryMeta,
+    SupportDeliveryWorker, SupportEvent, SupportHostError, SupportRejection, SupportSubmitOutcome,
+    WebCaseFrame, WebHistoryPoll, WebSupportSessionHub, WebTabSession,
 };
 pub use ui::{
     ChannelOptionExt, ChannelOptions, DiscordOptions, OmniAttachment, OmniAttachmentKind,

@@ -329,12 +329,34 @@ impl<C: Clock> SqliteDurableHost<C> {
         owner_id: &str,
         owner_epoch: u64,
     ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect_filtered(address, None, owner_id, owner_epoch)
+    }
+
+    /// Persist a fenced pre-send `Effect claim` strictly for the head unresolved effect of
+    /// `(address, target)` so slow, rate-limited, or `Unknown` recipients never block other targets.
+    pub fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect_filtered(address, Some(target), owner_id, owner_epoch)
+    }
+
+    fn claim_next_effect_filtered(
+        &self,
+        address: &str,
+        target: Option<&str>,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
         let now_u64 = self.clock.now_ms();
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
-        match claim_next_effect_in_tx(&tx, address, owner_id, owner_epoch, now_u64) {
+        match claim_next_effect_in_tx(&tx, address, target, owner_id, owner_epoch, now_u64) {
             BatchOpOutcome::Commit(res) => {
                 tx.commit().map_err(map_sqlite_err)?;
                 if matches!(res, Ok(Some(_))) {
@@ -423,6 +445,24 @@ impl<C: Clock> SqliteDurableHost<C> {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
         let status = reconcile_unknown_in_tx(&tx, id, action)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(status)
+    }
+
+    /// Operator-authorized manual retry of a single `Failed` or backed-off `Pending` effect.
+    pub fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        if !authorized {
+            return Err(DurableError::Unauthorized);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let status = manual_retry_effect_in_tx(&tx, id)?;
         tx.commit().map_err(map_sqlite_err)?;
         Ok(status)
     }
@@ -1279,6 +1319,7 @@ pub(crate) fn manual_retry_head_in_tx(
 pub(crate) fn claim_next_effect_in_tx(
     conn: &Connection,
     address: &str,
+    target_filter: Option<&str>,
     owner_id: &str,
     owner_epoch: u64,
     now_u64: u64,
@@ -1287,15 +1328,25 @@ pub(crate) fn claim_next_effect_in_tx(
         return BatchOpOutcome::Rollback(err);
     }
 
-    let head: Option<OutboxRecord> = match conn
-        .prepare_cached(
-            "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error
-             FROM durable_outbox
-             WHERE address = ?1 AND status NOT IN ('delivered', 'failed')
-             ORDER BY seq ASC, idx ASC LIMIT 1",
-        )
-        .and_then(|mut stmt| stmt.query_row(params![address], row_to_outbox).optional())
-    {
+    let head_res = match target_filter {
+        Some(target) => conn
+            .prepare_cached(
+                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error
+                 FROM durable_outbox
+                 WHERE address = ?1 AND target = ?2 AND status NOT IN ('delivered', 'failed')
+                 ORDER BY seq ASC, idx ASC LIMIT 1",
+            )
+            .and_then(|mut stmt| stmt.query_row(params![address, target], row_to_outbox).optional()),
+        None => conn
+            .prepare_cached(
+                "SELECT address, seq, idx, target, payload, idempotent, status, claim_owner, claim_epoch, attempts, next_retry_ms, last_error
+                 FROM durable_outbox
+                 WHERE address = ?1 AND status NOT IN ('delivered', 'failed')
+                 ORDER BY seq ASC, idx ASC LIMIT 1",
+            )
+            .and_then(|mut stmt| stmt.query_row(params![address], row_to_outbox).optional()),
+    };
+    let head: Option<OutboxRecord> = match head_res {
         Ok(row) => row,
         Err(err) => return BatchOpOutcome::Rollback(map_sqlite_err(err).into()),
     };
@@ -1510,6 +1561,45 @@ pub(crate) fn reconcile_unknown_in_tx(
         return Err(DurableError::NotFound);
     }
     Ok(status)
+}
+
+pub(crate) fn manual_retry_effect_in_tx(
+    conn: &Connection,
+    id: &DurableEffectId,
+) -> Result<EffectStatus, DurableError> {
+    let current: Option<String> = conn
+        .prepare_cached(
+            "SELECT status FROM durable_outbox
+             WHERE address = ?1 AND seq = ?2 AND idx = ?3",
+        )
+        .map_err(map_sqlite_err)?
+        .query_row(
+            params![id.address, u64_to_i64(id.seq), usize_to_i64(id.index)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    match current.as_deref() {
+        None => Err(DurableError::NotFound),
+        Some("unknown") => Err(DurableError::BlockedByUnknown(id.clone())),
+        Some("delivered" | "claimed") => Err(DurableError::Conflict),
+        Some(_) => {
+            let mut upd = conn
+                .prepare_cached(
+                    "UPDATE durable_outbox
+                     SET status = 'pending', attempts = 0, next_retry_ms = 0
+                     WHERE address = ?1 AND seq = ?2 AND idx = ?3",
+                )
+                .map_err(map_sqlite_err)?;
+            upd.execute(params![
+                id.address,
+                u64_to_i64(id.seq),
+                usize_to_i64(id.index),
+            ])
+            .map_err(map_sqlite_err)?;
+            Ok(EffectStatus::Pending)
+        }
+    }
 }
 
 pub(crate) fn outbox_for_conn(
@@ -3411,6 +3501,16 @@ impl<C: Clock> DurableHost for SqliteDurableHost<C> {
         self.claim_next_effect(address, owner_id, owner_epoch)
     }
 
+    async fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<OutboxRecord>, DurableError> {
+        self.claim_next_effect_for_target(address, target, owner_id, owner_epoch)
+    }
+
     async fn mark_effect_delivered(
         &self,
         id: &DurableEffectId,
@@ -3456,6 +3556,14 @@ impl<C: Clock> DurableHost for SqliteDurableHost<C> {
         authorized: bool,
     ) -> Result<EffectStatus, DurableError> {
         self.reconcile_unknown(id, action, authorized)
+    }
+
+    async fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> Result<EffectStatus, DurableError> {
+        self.manual_retry_effect(id, authorized)
     }
 
     async fn outbox_for(&self, address: &str) -> Result<Vec<OutboxRecord>, DurableError> {

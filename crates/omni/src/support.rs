@@ -1771,6 +1771,65 @@ impl SupportDeliveryWorker {
             .await
     }
 
+    /// Claim and deliver at most one pending outbox job strictly within `binding_id`'s
+    /// isolated recipient queue (`M08`), preserving per-binding version ordering while
+    /// ensuring 429/backoff/Unknown failures on other recipients never stall this binding.
+    pub async fn deliver_next_for_binding(
+        &self,
+        case_key: &OmniKey,
+        binding_id: &str,
+    ) -> Result<DeliveryStepOutcome, SupportHostError> {
+        self.deliver_next_for_binding_with_hook(case_key, binding_id, |_, _| true)
+            .await
+    }
+
+    /// Drain all currently claimable delivery jobs strictly for `binding_id` (`M08`).
+    pub async fn drain_binding(
+        &self,
+        case_key: &OmniKey,
+        binding_id: &str,
+    ) -> Result<Vec<DeliveryStepOutcome>, SupportHostError> {
+        let mut outcomes = Vec::new();
+        loop {
+            let step = self.deliver_next_for_binding(case_key, binding_id).await?;
+            let done = matches!(
+                step,
+                DeliveryStepOutcome::Idle
+                    | DeliveryStepOutcome::BlockedByUnknown { .. }
+                    | DeliveryStepOutcome::SimulatedCrashAfterSend { .. }
+                    | DeliveryStepOutcome::NoSender { .. }
+                    | DeliveryStepOutcome::Failed {
+                        status: EffectStatus::Pending,
+                        ..
+                    }
+            );
+            if !matches!(step, DeliveryStepOutcome::Idle) {
+                outcomes.push(step);
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Drain every distinct recipient binding present in `case_key`'s outbox **independently**
+    /// (`M08`), so a rate-limited, slow, permanently failed, or `Unknown` platform never slows
+    /// down or blocks healthy recipients.
+    pub async fn drain_all_bindings(
+        &self,
+        case_key: &OmniKey,
+    ) -> Result<BTreeMap<String, Vec<DeliveryStepOutcome>>, SupportHostError> {
+        let jobs = self.case_host.outbox_jobs(case_key).await?;
+        let binding_ids: BTreeSet<String> = jobs.into_iter().map(|(_, j)| j.binding_id).collect();
+        let mut per_binding = BTreeMap::new();
+        for binding_id in binding_ids {
+            let steps = self.drain_binding(case_key, &binding_id).await?;
+            per_binding.insert(binding_id, steps);
+        }
+        Ok(per_binding)
+    }
+
     /// Drain all currently claimable delivery jobs for `case_key` until `Idle` or blocked.
     pub async fn drain_case(
         &self,
@@ -1799,10 +1858,6 @@ impl SupportDeliveryWorker {
     /// Same as [`Self::deliver_next`], invoking `after_send_before_record` right after the
     /// network sink returns and before persisting the remote ID / outbox acknowledgment.
     /// Returning `false` simulates a crash between network send and durable ID write.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fenced durable effect claim, access re-check, sink dispatch, and copy ledger commit"
-    )]
     pub async fn deliver_next_with_after_send_hook<F>(
         &self,
         case_key: &OmniKey,
@@ -1811,8 +1866,40 @@ impl SupportDeliveryWorker {
     where
         F: FnOnce(&DeliveryJob, &PushDeliveryStatus) -> bool + Send,
     {
+        self.deliver_next_filtered(case_key, None, after_send_before_record)
+            .await
+    }
+
+    /// Same as [`Self::deliver_next_for_binding`] with an optional post-send fault hook.
+    pub async fn deliver_next_for_binding_with_hook<F>(
+        &self,
+        case_key: &OmniKey,
+        binding_id: &str,
+        after_send_before_record: F,
+    ) -> Result<DeliveryStepOutcome, SupportHostError>
+    where
+        F: FnOnce(&DeliveryJob, &PushDeliveryStatus) -> bool + Send,
+    {
+        self.deliver_next_filtered(case_key, Some(binding_id), after_send_before_record)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fenced durable effect claim, access re-check, sink dispatch, and copy ledger commit"
+    )]
+    async fn deliver_next_filtered<F>(
+        &self,
+        case_key: &OmniKey,
+        binding_filter: Option<&str>,
+        after_send_before_record: F,
+    ) -> Result<DeliveryStepOutcome, SupportHostError>
+    where
+        F: FnOnce(&DeliveryJob, &PushDeliveryStatus) -> bool + Send,
+    {
         let addr = case_key.storage_key();
-        let _claim_guard = self.claim_locks.lock(addr.clone()).await;
+        let lock_key = binding_filter.map_or_else(|| addr.clone(), |b| format!("{addr}:lane:{b}"));
+        let _claim_guard = self.claim_locks.lock(lock_key).await;
         let durable = self.case_host.durable_host();
 
         let Some(actor) = durable.actor(&addr).await? else {
@@ -1833,10 +1920,20 @@ impl SupportDeliveryWorker {
             (claimed.owner_id, claimed.owner_epoch)
         };
 
-        let record = match durable
-            .claim_next_effect(&addr, &owner_id, owner_epoch)
-            .await
-        {
+        let claim_res = match binding_filter {
+            Some(binding_id) => {
+                let target = format!("binding:{binding_id}");
+                durable
+                    .claim_next_effect_for_target(&addr, &target, &owner_id, owner_epoch)
+                    .await
+            }
+            None => {
+                durable
+                    .claim_next_effect(&addr, &owner_id, owner_epoch)
+                    .await
+            }
+        };
+        let record = match claim_res {
             Ok(Some(rec)) => rec,
             Ok(None) => return Ok(DeliveryStepOutcome::Idle),
             Err(DurableError::BlockedByUnknown(effect_id)) => {
@@ -2217,5 +2314,386 @@ mod btreemap_entries {
     {
         let entries: Vec<(K, V)> = Vec::deserialize(deserializer)?;
         Ok(entries.into_iter().collect())
+    }
+}
+
+// ============================================================================
+// M09: Web Support History Cursor Catch-Up, Compaction Gap Resync, and
+// Multi-Tab Revocation Hub
+// ============================================================================
+
+/// One ordered event delivered to a Web client during cursor catch-up or live streaming (`M09`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebCaseFrame {
+    /// Strictly monotonic durable stream position (deduplication cursor).
+    pub cursor: u64,
+    /// Committed support event visible to this participant's role.
+    pub event: SupportEvent,
+    /// True during catch-up replay before switching to live stream frames.
+    pub replay: bool,
+}
+
+/// Result of catching up a Web tab from its persisted client cursor (`M09`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebHistoryPoll {
+    /// Ordered missed events strictly after the client's `last_cursor`, with zero duplicates.
+    Events {
+        /// Missed events visible to this account's role.
+        frames: Vec<WebCaseFrame>,
+        /// New highest stream position observed (`last_cursor` if no new events).
+        next_cursor: u64,
+    },
+    /// Compaction pruned history past `last_cursor`; client must resync from current snapshot.
+    ResyncRequired {
+        /// Next position expected by the client (`last_cursor + 1`).
+        expected_next: u64,
+        /// Earliest stream position still retained after compaction.
+        earliest_available: u64,
+        /// Current role-filtered visible messages snapshot for resynchronization.
+        snapshot_messages: Vec<CaseMessage>,
+    },
+    /// Participant access is revoked; client must terminate all open tabs.
+    Revoked,
+}
+
+/// Open browser tab session registered in [`WebSupportSessionHub`] (`M09`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebTabSession {
+    /// Unique tab identifier (one user may open multiple tabs simultaneously).
+    pub tab_id: String,
+    /// Account owning this browser tab.
+    pub account_id: String,
+    /// Last durable stream position acknowledged by this tab.
+    pub last_cursor: u64,
+    /// True while connected; set to `false` immediately upon revocation.
+    pub open: bool,
+    /// Frames delivered to this tab in strict cursor order without duplicates.
+    pub delivered: Vec<WebCaseFrame>,
+}
+
+/// Multi-tab Web support history & revocation coordinator backed by [`SupportCaseHost`] (`M09`).
+#[derive(Clone, Default)]
+pub struct WebSupportSessionHub {
+    tabs: Arc<RwLock<BTreeMap<(String, String), WebTabSession>>>,
+}
+
+impl WebSupportSessionHub {
+    /// Create an empty Web support session hub.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Durable event stream ID emitted by [`SupportCaseHost`] for `case_key`.
+    #[must_use]
+    pub fn stream_id_for(case_key: &OmniKey) -> String {
+        format!("support-stream:{}", case_key.storage_key())
+    }
+
+    /// Register or reconnect a browser tab for `(case_key, account_id)` starting from
+    /// `last_cursor`, catching up missed history strictly before live delivery.
+    pub async fn connect_and_catch_up(
+        &self,
+        case_host: &SupportCaseHost,
+        case_key: &OmniKey,
+        account_id: &str,
+        tab_id: &str,
+        last_cursor: u64,
+    ) -> Result<WebHistoryPoll, SupportHostError> {
+        let case = case_host.load_case(case_key).await?;
+        let Some(participant) = case.participants.get(account_id) else {
+            return Ok(WebHistoryPoll::Revoked);
+        };
+        if participant.access != ParticipantAccess::Active {
+            self.revoke_account_tabs(case_key, account_id);
+            return Ok(WebHistoryPoll::Revoked);
+        }
+
+        let stream_id = Self::stream_id_for(case_key);
+        let poll = case_host
+            .durable_host()
+            .read_stream_after(&stream_id, last_cursor, 4096)
+            .await?;
+
+        let result = match poll {
+            relega_storage::SubscriptionPoll::Gap { report, .. } => {
+                let snapshot_messages = case
+                    .visible_messages_for(account_id)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                WebHistoryPoll::ResyncRequired {
+                    expected_next: report.expected_next,
+                    earliest_available: report.earliest_available,
+                    snapshot_messages,
+                }
+            }
+            relega_storage::SubscriptionPoll::Events(raw_events) => {
+                let mut frames = Vec::new();
+                let mut next_cursor = last_cursor;
+                for raw in raw_events {
+                    next_cursor = next_cursor.max(raw.position);
+                    let ev: SupportEvent = serde_json::from_slice(&raw.payload)?;
+                    if event_visible_to_role(&ev, participant.role) {
+                        frames.push(WebCaseFrame {
+                            cursor: raw.position,
+                            event: ev,
+                            replay: true,
+                        });
+                    }
+                }
+                let tab_key = (case_key.storage_key(), tab_id.to_owned());
+                self.tabs
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        tab_key,
+                        WebTabSession {
+                            tab_id: tab_id.to_owned(),
+                            account_id: account_id.to_owned(),
+                            last_cursor: next_cursor,
+                            open: true,
+                            delivered: frames.clone(),
+                        },
+                    );
+                WebHistoryPoll::Events {
+                    frames,
+                    next_cursor,
+                }
+            }
+        };
+        Ok(result)
+    }
+
+    /// Push a committed live event at `cursor` to all open, authorized tabs for `case_key`,
+    /// deduplicating any event `cursor <= tab.last_cursor` and immediately closing all tabs
+    /// belonging to a newly revoked participant.
+    pub fn publish_live(
+        &self,
+        case: &SupportCase,
+        case_key: &OmniKey,
+        cursor: u64,
+        event: &SupportEvent,
+    ) {
+        if let SupportEvent::ParticipantRevoked {
+            target_account_id, ..
+        } = event
+        {
+            self.revoke_account_tabs(case_key, target_account_id);
+        }
+        let case_addr = case_key.storage_key();
+        let mut guard = self.tabs.write().unwrap_or_else(PoisonError::into_inner);
+        for ((addr, _), tab) in guard.iter_mut() {
+            if addr != &case_addr || !tab.open {
+                continue;
+            }
+            let Some(part) = case.participants.get(&tab.account_id) else {
+                tab.open = false;
+                continue;
+            };
+            if part.access != ParticipantAccess::Active {
+                tab.open = false;
+                continue;
+            }
+            if cursor <= tab.last_cursor {
+                continue;
+            }
+            tab.last_cursor = cursor;
+            if event_visible_to_role(event, part.role) {
+                tab.delivered.push(WebCaseFrame {
+                    cursor,
+                    event: event.clone(),
+                    replay: false,
+                });
+            }
+        }
+    }
+
+    /// Immediately close every open tab owned by `account_id` on `case_key`.
+    pub fn revoke_account_tabs(&self, case_key: &OmniKey, account_id: &str) -> usize {
+        let case_addr = case_key.storage_key();
+        let mut closed = 0;
+        let mut guard = self.tabs.write().unwrap_or_else(PoisonError::into_inner);
+        for ((addr, _), tab) in guard.iter_mut() {
+            if addr == &case_addr && tab.account_id == account_id && tab.open {
+                tab.open = false;
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Snapshot one registered browser tab for assertions or inspection.
+    #[must_use]
+    pub fn tab(&self, case_key: &OmniKey, tab_id: &str) -> Option<WebTabSession> {
+        self.tabs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(case_key.storage_key(), tab_id.to_owned()))
+            .cloned()
+    }
+}
+
+fn event_visible_to_role(event: &SupportEvent, role: ParticipantRole) -> bool {
+    match event {
+        SupportEvent::MessageRecorded { message, .. } => {
+            message.visibility == BindingVisibility::ExternalClient
+                || role.can_view_internal_notes()
+        }
+        SupportEvent::CaseOpened { .. }
+        | SupportEvent::OperatorAssigned { .. }
+        | SupportEvent::CaseClosed { .. }
+        | SupportEvent::ParticipantRevoked { .. } => true,
+        SupportEvent::ParticipantUpserted { .. }
+        | SupportEvent::BindingAttached { .. }
+        | SupportEvent::CopyOutcomeRecorded { .. } => role.can_view_internal_notes(),
+    }
+}
+
+// ============================================================================
+// M10: Discord Thread-to-Case Routing Policy (Independent Guild Threads,
+// Internal Discussion vs Explicit Client Reply, No General Fallback, Reconnect Dedup)
+// ============================================================================
+
+/// Routing entry binding one Discord thread inside a guild to one support case (`M10`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscordThreadBinding {
+    /// Owning organization boundary.
+    pub org_id: OrganizationId,
+    /// Bound support case ID.
+    pub case_id: String,
+    /// Bound [`ChatBinding::binding_id`].
+    pub binding_id: String,
+    /// Discord integration ID.
+    pub integration_id: IntegrationId,
+    /// Discord guild ID.
+    pub guild_id: String,
+    /// Discord parent channel ID (never used as a fallback if `thread_id` is deleted!).
+    pub parent_channel_id: String,
+    /// Authoritative Discord thread channel ID.
+    pub thread_id: String,
+    /// Prefix that explicitly promotes a staff thread message to a client-facing public reply
+    /// (for example `"/reply "` or `"!public "`); plain thread messages stay `InternalStaff`.
+    pub public_reply_prefix: String,
+}
+
+/// Multi-thread Discord support router isolating threads within the same guild, separating
+/// private thread discussions from explicit client replies, and preventing reconnect loops (`M10`).
+#[derive(Clone, Debug, Default)]
+pub struct DiscordThreadRouter {
+    by_thread: BTreeMap<(IntegrationId, String, String), DiscordThreadBinding>,
+}
+
+impl DiscordThreadRouter {
+    /// Create an empty Discord thread router.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind a Discord `(integration_id, guild_id, thread_id)` to a [`SupportCase`].
+    pub fn register_thread(&mut self, binding: DiscordThreadBinding) {
+        self.by_thread.insert(
+            (
+                binding.integration_id.clone(),
+                binding.guild_id.clone(),
+                binding.thread_id.clone(),
+            ),
+            binding,
+        );
+    }
+
+    /// Look up the bound case for `(integration_id, guild_id, thread_id)`.
+    #[must_use]
+    pub fn resolve(
+        &self,
+        integration_id: &IntegrationId,
+        guild_id: &str,
+        thread_id: &str,
+    ) -> Option<&DiscordThreadBinding> {
+        self.by_thread.get(&(
+            integration_id.clone(),
+            guild_id.to_owned(),
+            thread_id.to_owned(),
+        ))
+    }
+
+    /// Route an inbound Discord Gateway thread message into either [`SupportCommand::PostPublicReply`]
+    /// (only when explicitly prefixed with `public_reply_prefix` or flagged `explicit_public_action`)
+    /// or [`SupportCommand::PostInternalNote`] (default for internal staff thread discussion),
+    /// while ignoring bot-authored messages and deduplicating reconnect replays via
+    /// `(integration_id, remote_event_id)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "maps full Discord Gateway thread dispatch fields into a SupportCommand"
+    )]
+    pub async fn ingest_thread_message(
+        &self,
+        case_host: &SupportCaseHost,
+        integration_id: &IntegrationId,
+        guild_id: &str,
+        thread_id: &str,
+        author_account_id: &str,
+        is_bot_author: bool,
+        discord_message_id: &str,
+        gateway_event_id: &str,
+        content: &str,
+        explicit_public_action: bool,
+    ) -> Result<Option<SupportSubmitOutcome>, SupportHostError> {
+        if is_bot_author {
+            return Ok(None);
+        }
+        let Some(binding) = self.resolve(integration_id, guild_id, thread_id) else {
+            return Ok(None);
+        };
+        let case_key = OmniKey::shared_case(binding.org_id.as_str(), binding.case_id.clone());
+        let trimmed = content.trim();
+        let (is_public, body) = if explicit_public_action {
+            (true, trimmed)
+        } else if !binding.public_reply_prefix.is_empty()
+            && let Some(stripped) = trimmed.strip_prefix(&binding.public_reply_prefix)
+        {
+            (true, stripped.trim())
+        } else {
+            (false, trimmed)
+        };
+
+        let origin_remote = RemoteMessageRef {
+            integration_id: binding.integration_id.clone(),
+            channel: ChannelId::DISCORD,
+            conversation_id: binding.parent_channel_id.clone(),
+            thread_id: Some(binding.thread_id.clone()),
+            remote_message_id: discord_message_id.to_owned(),
+        };
+        let cmd_id = format!("dc:{}:{gateway_event_id}", binding.integration_id);
+        let msg_id = format!("dc-msg-{discord_message_id}");
+
+        let cmd = if is_public {
+            SupportCommand::PostPublicReply {
+                org_id: binding.org_id.clone(),
+                actor_account_id: author_account_id.to_owned(),
+                message_id: msg_id,
+                text: body.to_owned(),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: Some(binding.binding_id.clone()),
+                origin_remote: Some(origin_remote),
+                remote_event_id: Some(gateway_event_id.to_owned()),
+            }
+        } else {
+            SupportCommand::PostInternalNote {
+                org_id: binding.org_id.clone(),
+                actor_account_id: author_account_id.to_owned(),
+                message_id: msg_id,
+                text: body.to_owned(),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: Some(binding.binding_id.clone()),
+                origin_remote: Some(origin_remote),
+                remote_event_id: Some(gateway_event_id.to_owned()),
+            }
+        };
+        let outcome = case_host.submit(&case_key, &cmd_id, cmd).await?;
+        Ok(Some(outcome))
     }
 }

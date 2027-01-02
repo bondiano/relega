@@ -25,7 +25,8 @@ use crate::codec::{InspectCodec, InspectKey, apply_json_merge_patch};
 use crate::reproducer::export_actor_reproducer;
 use crate::wire::{
     ActionResultResponse, ActorDetailResponse, ActorRowWire, ActorsListResponse,
-    AgentForkRequestWire, AgentsSnapshotWire, ChannelsSnapshotWire, HealthSnapshot,
+    AgentForkRequestWire, AgentsSnapshotWire, CaseDeliveryMetricsWire,
+    CaseDeliveryRetryRequestWire, CaseDeliverySnapshotWire, ChannelsSnapshotWire, HealthSnapshot,
     HitlDecisionRequestWire, InjectEventResponse, PatchMode, PatchStateResponse, QuarantinedWire,
     RegistrySummaryWire, RouteHeatmapWire, RouteInfoWire, RoutesResponse, RuntimeEventWire,
     ShadowWarningWire, StageCountWire, TapEventWire, TurnRecordWire,
@@ -75,6 +76,28 @@ pub trait AgentInspectBackend: Send + Sync {
 pub trait ChannelsInspectBackend: Send + Sync {
     /// Snapshot per-channel health/lag/rate-limits, active durable streams, and `/link` bindings.
     fn snapshot(&self) -> InspectFuture<'_, ChannelsSnapshotWire>;
+}
+
+/// Decoupled, object-safe inspection backend for support-case per-recipient delivery queues
+/// (`GET /_relega/support/cases/{org_id}/{case_id}`, `GET /_relega/support/metrics`,
+/// `POST /_relega/support/retry`) (`M11`).
+pub trait SupportDeliveryInspectBackend: Send + Sync {
+    /// Snapshot per-recipient delivery rows for `(org_id, case_id)` filtered by `viewer_role`.
+    fn case_snapshot<'a>(
+        &'a self,
+        org_id: &'a str,
+        case_id: &'a str,
+        viewer_role: &'a str,
+    ) -> InspectFuture<'a, Result<CaseDeliverySnapshotWire, String>>;
+
+    /// Aggregate delivery metrics across cases strictly free of message text and personal IDs.
+    fn metrics(&self) -> InspectFuture<'_, CaseDeliveryMetricsWire>;
+
+    /// Retry or reconcile a single permitted problematic delivery entry.
+    fn retry_or_reconcile(
+        &self,
+        req: CaseDeliveryRetryRequestWire,
+    ) -> InspectFuture<'_, Result<ActionResultResponse, String>>;
 }
 
 /// Errors returned by type-erased inspector backends mapped to HTTP status codes.

@@ -36,12 +36,13 @@ use crate::durable::{
     confirm_source_offset_in_tx, confirmed_source_offset_conn, domain_operation_conn,
     durable_diagnostics_conn, install_staging_checkpoint_in_tx, list_actor_addresses_conn,
     list_pending_schedules_conn, load_checkpoints_conn, load_replay_snapshot_conn,
-    load_stream_range_conn, manual_retry_head_in_tx, mark_effect_delivered_in_tx,
-    mark_effect_retry_or_fail_in_tx, mark_effect_unknown_in_tx, migrate_durable_schema,
-    outbox_for_conn, peek_head_conn, pending_for_conn, poll_subscription_on_conn,
-    prune_completed_receipts_in_tx, prune_delivered_outbox_in_tx, prune_domain_operations_in_tx,
-    prune_inactive_schedules_in_tx, prune_stream_with_policy_on_conn, read_stream_after_conn,
-    receipt_conn, reconcile_unknown_in_tx, record_turn_failure_in_tx, register_subscription_in_tx,
+    load_stream_range_conn, manual_retry_effect_in_tx, manual_retry_head_in_tx,
+    mark_effect_delivered_in_tx, mark_effect_retry_or_fail_in_tx, mark_effect_unknown_in_tx,
+    migrate_durable_schema, outbox_for_conn, peek_head_conn, pending_for_conn,
+    poll_subscription_on_conn, prune_completed_receipts_in_tx, prune_delivered_outbox_in_tx,
+    prune_domain_operations_in_tx, prune_inactive_schedules_in_tx,
+    prune_stream_with_policy_on_conn, read_stream_after_conn, receipt_conn,
+    reconcile_unknown_in_tx, record_turn_failure_in_tx, register_subscription_in_tx,
     resync_subscription_on_conn, schedule_conn, stream_revision_conn, subscription_cursor_conn,
     upsert_schedule_in_tx, verify_and_promote_checkpoint_on_conn,
 };
@@ -994,7 +995,37 @@ impl<C: Clock> DurableHost for AsyncSqliteDurableHost<C> {
             let now_u64 = self.inner.clock.now_ms();
             self.submit_batch(move |conn, flags| {
                 let outcome =
-                    claim_next_effect_in_tx(conn, &address, &owner_id, owner_epoch, now_u64);
+                    claim_next_effect_in_tx(conn, &address, None, &owner_id, owner_epoch, now_u64);
+                if matches!(outcome, BatchOpOutcome::Commit(Ok(Some(_)))) {
+                    flags.effect_claim = true;
+                }
+                outcome
+            })
+            .await
+        }
+    }
+
+    fn claim_next_effect_for_target(
+        &self,
+        address: &str,
+        target: &str,
+        owner_id: &str,
+        owner_epoch: u64,
+    ) -> impl Future<Output = Result<Option<OutboxRecord>, DurableError>> + Send {
+        let address = address.to_owned();
+        let target = target.to_owned();
+        let owner_id = owner_id.to_owned();
+        async move {
+            let now_u64 = self.inner.clock.now_ms();
+            self.submit_batch(move |conn, flags| {
+                let outcome = claim_next_effect_in_tx(
+                    conn,
+                    &address,
+                    Some(&target),
+                    &owner_id,
+                    owner_epoch,
+                    now_u64,
+                );
                 if matches!(outcome, BatchOpOutcome::Commit(Ok(Some(_)))) {
                     flags.effect_claim = true;
                 }
@@ -1092,6 +1123,23 @@ impl<C: Clock> DurableHost for AsyncSqliteDurableHost<C> {
             }
             self.submit_batch(move |conn, _flags| {
                 result_to_outcome(reconcile_unknown_in_tx(conn, &id, action))
+            })
+            .await
+        }
+    }
+
+    fn manual_retry_effect(
+        &self,
+        id: &DurableEffectId,
+        authorized: bool,
+    ) -> impl Future<Output = Result<EffectStatus, DurableError>> + Send {
+        let id = id.clone();
+        async move {
+            if !authorized {
+                return Err(DurableError::Unauthorized);
+            }
+            self.submit_batch(move |conn, _flags| {
+                result_to_outcome(manual_retry_effect_in_tx(conn, &id))
             })
             .await
         }

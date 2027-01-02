@@ -493,3 +493,115 @@ async fn logged_effect_lost_response_preserves_state_and_never_replays_plugin() 
         &transport.receiver_deliveries,
     );
 }
+
+#[test]
+fn m08_m11_sqlite_target_isolated_outbox_and_manual_retry_survive_restart() {
+    use relega_storage::{OutboxSpec, TurnCommit, TurnCommitKind};
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("m08_m11_outbox.sqlite3");
+    let addr = "case:acme:c-sqlite-1";
+
+    let failed_dc_id = {
+        let host = SqliteDurableHost::open(&db_path).expect("open sqlite");
+        let actor = host.claim_owner(addr, "w1", 1).expect("claim owner");
+        let admit = host
+            .admit(&AdmitRequest {
+                address: String::from(addr),
+                receipt_key: String::from("rcpt-1"),
+                codec: String::from("test/v1"),
+                payload: b"hello".to_vec(),
+                policy: DeliveryPolicy::AtLeastOnce,
+                source_id: None,
+                source_stream: None,
+                inbox_capacity: 4,
+            })
+            .expect("admit");
+        let seq = match admit {
+            relega_storage::AdmitOutcome::Accepted { seq, .. } => seq,
+            other @ relega_storage::AdmitOutcome::Duplicate { .. } => {
+                panic!("expected accepted, got {other:?}")
+            }
+        };
+        host.complete_turn(TurnCommit {
+            address: String::from(addr),
+            expected_seq: seq,
+            expected_revision: actor.revision,
+            owner_id: String::from("w1"),
+            owner_epoch: 1,
+            kind: TurnCommitKind::Commit {
+                schema_version: 1,
+                next_snapshot: b"snap".to_vec(),
+                cached_reply: None,
+                operation_key: None,
+                facts: Vec::new(),
+                effects: vec![
+                    OutboxSpec {
+                        target: String::from("binding:dc-1"),
+                        payload: b"dc-msg".to_vec(),
+                        idempotent: false,
+                    },
+                    OutboxSpec {
+                        target: String::from("binding:tg-1"),
+                        payload: b"tg-msg".to_vec(),
+                        idempotent: false,
+                    },
+                ],
+            },
+            receipt_ttl: None,
+        })
+        .expect("commit");
+
+        // Mark Discord binding Unknown and verify Telegram binding STILL claims cleanly!
+        let dc = host
+            .claim_next_effect_for_target(addr, "binding:dc-1", "w1", 1)
+            .expect("claim dc")
+            .expect("dc row");
+        host.mark_effect_unknown(&dc.id, "w1", 1, "timeout")
+            .expect("mark dc unknown");
+        assert_eq!(
+            host.claim_next_effect_for_target(addr, "binding:dc-1", "w1", 1),
+            Err(DurableError::BlockedByUnknown(dc.id.clone()))
+        );
+        // manual_retry_effect MUST reject Unknown (requires explicit reconcile_unknown)!
+        assert_eq!(
+            host.manual_retry_effect(&dc.id, true),
+            Err(DurableError::BlockedByUnknown(dc.id.clone()))
+        );
+
+        let tg = host
+            .claim_next_effect_for_target(addr, "binding:tg-1", "w1", 1)
+            .expect("claim tg while dc is unknown")
+            .expect("tg row");
+        host.mark_effect_delivered(&tg.id, "w1", 1)
+            .expect("deliver tg");
+
+        // Reconcile dc to Failed so we can verify manual_retry_effect across full disk restart.
+        host.reconcile_unknown(&dc.id, ReconcileAction::MarkFailed, true)
+            .expect("mark dc failed");
+        dc.id
+    };
+
+    // Full SQLite file reopen (simulated process restart):
+    let reopened = SqliteDurableHost::open(&db_path).expect("reopen sqlite");
+    let _ = reopened.claim_owner(addr, "w2", 2).expect("reclaim owner");
+    assert_eq!(
+        reopened.manual_retry_effect(&failed_dc_id, false),
+        Err(DurableError::Unauthorized)
+    );
+    assert_eq!(
+        reopened
+            .manual_retry_effect(&failed_dc_id, true)
+            .expect("authorized manual retry"),
+        EffectStatus::Pending
+    );
+    let reclaimed = reopened
+        .claim_next_effect_for_target(addr, "binding:dc-1", "w2", 2)
+        .expect("reclaim retried dc")
+        .expect("retried dc row");
+    assert_eq!(reclaimed.id, failed_dc_id);
+    assert_eq!(reclaimed.attempts, 1);
+    reopened
+        .mark_effect_delivered(&reclaimed.id, "w2", 2)
+        .expect("deliver retried dc");
+}
