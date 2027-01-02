@@ -3,6 +3,7 @@
 
 pub mod compare_report;
 pub mod discord_bench;
+pub mod fault_compare;
 pub mod fixtures;
 pub mod http_bench;
 pub mod internal;

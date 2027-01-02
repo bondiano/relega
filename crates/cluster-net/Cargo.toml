@@ -44,8 +44,12 @@ tracing.workspace = true
 pretty_assertions.workspace = true
 rcgen = "0.14"
 relega-core.workspace = true
-relega-room = { path = "../../examples/room" }
+relega-room = { path = "../../examples/room", features = ["serde"] }
 relega-sqlite = { path = "../sqlite" }
 relega-storage.workspace = true
 tempfile.workspace = true
 turmoil.workspace = true
+
+[[test]]
+name = "cluster_room_reservation"
+required-features = ["worker"]

@@ -188,3 +188,63 @@ async fn end_to_end_bot_scenarios_s1_through_s6_quick_smoke_pass() {
     assert_eq!(s6_logged.counters["extra_dup_turns"], 0);
     assert_eq!(s6_logged.replies_received, s6_logged.updates_injected);
 }
+
+#[tokio::test]
+async fn b04_telegram_and_discord_fault_suites_emit_two_independent_reports_with_stage_breakdown_and_ack_parity_guard()
+ {
+    use relega_bench::fault_compare::{
+        AckBoundarySpec, FaultCompareError, FaultScenarioKind, run_discord_fault_suite,
+        run_telegram_fault_suite, validate_fault_comparison_parity,
+    };
+
+    let tg_report = run_telegram_fault_suite(5, 6, 500.0, AckBoundarySpec::SqliteWalFull).await;
+    let dc_report = run_discord_fault_suite(5, 6, 500.0, AckBoundarySpec::SqliteWalFull).await;
+
+    assert_eq!(tg_report.channel, "telegram");
+    assert_eq!(dc_report.channel, "discord");
+    assert_eq!(tg_report.scenarios.len(), 5);
+    assert_eq!(dc_report.scenarios.len(), 5);
+
+    for report in [&tg_report, &dc_report] {
+        for sc in &report.scenarios {
+            assert_eq!(sc.completed_ops, 30, "all 5x6 ops must complete");
+            assert_eq!(sc.errors, 0, "zero unrecovered errors in {:?}", sc.scenario);
+            assert_eq!(sc.drops, 0, "zero silent drops in {:?}", sc.scenario);
+            assert_eq!(sc.duplicates, 0, "zero duplicates in {:?}", sc.scenario);
+            assert!(sc.completed_within_p99_budget > 0);
+            assert!(sc.throughput_spread.median > 0.0);
+            assert!(sc.stages.queue_p99_ms >= 0.0);
+            assert!(sc.stages.handler_p99_ms >= 0.0);
+            assert!(sc.stages.transport_p99_ms >= 0.0);
+            if sc.scenario == FaultScenarioKind::SlowHandler {
+                assert!(
+                    sc.stages.handler_p50_ms >= 3.0,
+                    "slow handler stage must surface in handler_p50_ms: {:?}",
+                    sc.stages
+                );
+            }
+        }
+        // Must serialize cleanly as an independent JSON report.
+        let json = serde_json::to_string(report).expect("serialize fault report");
+        assert!(json.contains(&report.channel));
+    }
+
+    // Disqualify mismatched ACK boundaries and mixed channels!
+    let mut tg_in_mem = tg_report.clone();
+    tg_in_mem.ack_boundary = AckBoundarySpec::InMemory;
+    assert_eq!(
+        validate_fault_comparison_parity(&tg_report, &tg_in_mem),
+        Err(FaultCompareError::AckBoundaryMismatch {
+            left: AckBoundarySpec::SqliteWalFull,
+            right: AckBoundarySpec::InMemory,
+        })
+    );
+    assert_eq!(
+        validate_fault_comparison_parity(&tg_report, &dc_report),
+        Err(FaultCompareError::ChannelMismatch {
+            left: String::from("telegram"),
+            right: String::from("discord"),
+        })
+    );
+    assert!(validate_fault_comparison_parity(&tg_report, &tg_report).is_ok());
+}

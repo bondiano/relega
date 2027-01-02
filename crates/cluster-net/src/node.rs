@@ -5206,17 +5206,12 @@ async fn run_shard_opaque_applier(
                 }
                 let last_slot = slot_cmds.last().map_or(0, |(s, _)| *s);
                 let fast_disk = node.disk_pool.ewma_fsync_us() < FAST_FSYNC_THRESHOLD_US;
-                let shard_count = node
-                    .shards
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len();
-                // Inline non-blocking `redb` applies only on single-shard / tiny-shard (<= 4)
-                // fast-fdatasync hosts to eliminate `spawn_blocking` handoff jitter, while
-                // offloading multi-shard sets (>= 8 shards) and slow-disk hosts so 48-192
-                // concurrent `redb::commit()` calls never starve Tokio async consensus loops
-                // or shatter `MultiShardBatchBarrier` lockstep.
-                let apply_res = if (node.group_wal.is_none() || (fast_disk && shard_count <= 4))
+                // Inline non-blocking `Durability::None` `redb` applies on fast-fdatasync disks
+                // (`apply_is_nonblocking` already returns `false` whenever a periodic/pre-compaction
+                // `Durability::Immediate` checkpoint is due, which always offloads to `spawn_blocking`).
+                // Eliminates thousands of 35-us blocking-thread handoffs across 64 shards on 4-vCPU
+                // Linux VMs while slow-disk hosts keep offloading.
+                let apply_res = if (node.group_wal.is_none() || fast_disk)
                     && engine.apply_is_nonblocking(shard, last_slot)
                 {
                     Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
@@ -6231,12 +6226,12 @@ fn multi_shard_coalesce_timings(
 ) -> (Duration, Duration) {
     let target_u64 = u64::try_from(local_leaders).unwrap_or(64);
     let min_window = if fast_disk {
-        // Fast-fsync disks (Linux ext4/xfs fdatasync <2 ms): keep barrier deadlines
-        // proportional to real commit cost so sparse or hashed waves never sit idle for 9 ms.
+        // Fast-fsync disks (Linux ext4/xfs fdatasync <2 ms): keep barrier deadlines wide
+        // enough to share one WAL sync per 64-shard wave without stalling 9 ms on sparse waves.
         if local_leaders >= 32 {
-            2_500
+            3_500
         } else if local_leaders >= 16 {
-            1_800
+            2_000
         } else {
             target_u64.saturating_mul(100).clamp(800, 1_500)
         }
@@ -6260,9 +6255,9 @@ fn multi_shard_coalesce_timings(
     };
     let min_linger_floor = if fast_disk {
         if local_leaders >= 32 {
-            900
+            1_200
         } else if local_leaders >= 16 {
-            500
+            600
         } else {
             target_u64.saturating_mul(20).clamp(350, 800)
         }
@@ -6333,12 +6328,11 @@ fn should_coalesce_small_batch(
         if mine > 0 { mine } else { hosted_shards }
     }
     .clamp(2, 64);
-    // On fast-fsync disks (Linux fdatasync <2 ms), release at a 75% settled quorum so 1-2
-    // empty hashed shards never force a wave to sleep until the barrier ceiling; on slow-fsync
-    // disks (macOS F_FULLFSYNC / cloud EBS), hold for full local-leader lockstep so every shard
-    // shares a single expensive physical sync.
+    // On fast-fsync disks (Linux fdatasync <2 ms), release at an 87.5% settled quorum
+    // (56/64 shards) so waves still coalesce into ~1 WAL sync while 1-2 empty hashed shards
+    // never force a full timeout; on slow-fsync disks (macOS F_FULLFSYNC), hold 100% lockstep.
     let target = if fast_disk {
-        (local_leaders.saturating_mul(3) / 4).clamp(2, local_leaders)
+        (local_leaders.saturating_mul(7) / 8).clamp(2, local_leaders)
     } else {
         local_leaders
     };

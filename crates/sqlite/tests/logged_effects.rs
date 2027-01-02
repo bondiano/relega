@@ -605,3 +605,141 @@ fn m08_m11_sqlite_target_isolated_outbox_and_manual_retry_survive_restart() {
         .mark_effect_delivered(&reclaimed.id, "w2", 2)
         .expect("deliver retried dc");
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end A03 verification across SqliteDurableHost and AsyncSqliteDurableHost reopen, timers, outbox, and receipt TTL"
+)]
+async fn a03_sqlite_and_async_sqlite_provider_guarantees_preserve_state_receipts_timers_and_ttl_across_restart()
+ {
+    use relega_core::messaging::AckStatus;
+    use relega_storage::{
+        ManualClock, OutboxSpec, ScheduleOp, ScheduleSpec, TurnCommit, TurnCommitKind,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("a03_provider.sqlite3");
+    let clock = ManualClock::new(10_000);
+    let addr = "a03:room:sqlite";
+
+    {
+        let host =
+            SqliteDurableHost::open_with_clock(&db_path, clock.clone()).expect("open sqlite");
+        let actor = host.claim_owner(addr, "node-1", 1).expect("claim");
+        let req = AdmitRequest {
+            address: String::from(addr),
+            receipt_key: String::from("a03:sqlite:rcpt:1"),
+            codec: String::from("booking/v1"),
+            payload: b"hold-sqlite".to_vec(),
+            policy: DeliveryPolicy::EffectivelyOnce,
+            source_id: Some(7),
+            source_stream: Some(String::from("ingress-main")),
+            inbox_capacity: 8,
+        };
+        let seq = match host.admit(&req).expect("admit") {
+            relega_storage::AdmitOutcome::Accepted { seq, .. } => seq,
+            other @ relega_storage::AdmitOutcome::Duplicate { .. } => {
+                panic!("expected accepted, got {other:?}")
+            }
+        };
+        let status = host
+            .complete_turn_guarded(
+                TurnCommit {
+                    address: String::from(addr),
+                    expected_seq: seq,
+                    expected_revision: actor.revision,
+                    owner_id: String::from("node-1"),
+                    owner_epoch: 1,
+                    kind: TurnCommitKind::Commit {
+                        schema_version: 1,
+                        next_snapshot: b"snap-sqlite-v1".to_vec(),
+                        cached_reply: Some(b"ok-sqlite".to_vec()),
+                        operation_key: None,
+                        facts: Vec::new(),
+                        effects: vec![OutboxSpec {
+                            target: String::from("binding:tg"),
+                            payload: b"notify".to_vec(),
+                            idempotent: false,
+                        }],
+                    },
+                    receipt_ttl: Some(Duration::from_secs(5)),
+                },
+                &[ScheduleOp::Upsert(ScheduleSpec::one_shot(
+                    "sched-sqlite-1",
+                    addr,
+                    "expire",
+                    b"expire".to_vec(),
+                    20_000,
+                ))],
+                None,
+            )
+            .expect("commit");
+        assert_eq!(status, AckStatus::Committed { seq });
+    }
+
+    // Reopen exact same SQLite file: state, receipt, outbox, AND timer survive!
+    let reopened =
+        SqliteDurableHost::open_with_clock(&db_path, clock.clone()).expect("reopen sqlite");
+    let recovered_actor = reopened
+        .actor(addr)
+        .expect("actor")
+        .expect("actor persisted");
+    assert_eq!(recovered_actor.snapshot, b"snap-sqlite-v1");
+    assert_eq!(reopened.outbox_for(addr).expect("outbox").len(), 1);
+    assert_eq!(
+        reopened.list_pending_schedules().expect("schedules").len(),
+        1
+    );
+    assert!(
+        reopened
+            .receipt("a03:sqlite:rcpt:1")
+            .expect("receipt")
+            .is_some()
+    );
+
+    // Advance past TTL: pinned until confirmed source offset > 7, then pruned cleanly.
+    clock.advance(Duration::from_secs(6));
+    assert_eq!(reopened.prune_completed_receipts().expect("prune"), 0);
+    reopened
+        .confirm_source_offset("ingress-main", 8)
+        .expect("confirm offset");
+    assert_eq!(reopened.prune_completed_receipts().expect("prune"), 1);
+    assert!(
+        reopened
+            .receipt("a03:sqlite:rcpt:1")
+            .expect("receipt")
+            .is_none()
+    );
+
+    #[cfg(feature = "tokio")]
+    {
+        use relega_sqlite::{AsyncSqliteDurableHost, GroupCommitConfig};
+        use relega_storage::DurableHost as _;
+        drop(reopened);
+        let async_host = AsyncSqliteDurableHost::open_with_clock_and_config(
+            &db_path,
+            clock,
+            GroupCommitConfig::default(),
+        )
+        .expect("open async");
+        assert_eq!(
+            async_host
+                .actor(addr)
+                .await
+                .expect("async actor")
+                .expect("persisted")
+                .snapshot,
+            b"snap-sqlite-v1"
+        );
+        assert_eq!(async_host.outbox_for(addr).await.expect("outbox").len(), 1);
+        assert_eq!(
+            async_host
+                .list_pending_schedules()
+                .await
+                .expect("schedules")
+                .len(),
+            1
+        );
+    }
+}

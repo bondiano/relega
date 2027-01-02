@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relega_cluster::{ChatKey, Command, Outcome, Owner, Rejection, Ticket};
+use relega_cluster::{ChatKey, Command, Outcome, Owner, Rejection, Ticket, Worker};
 use relega_core::domain::Aggregate;
 use relega_storage::{
     BackendErrorKind, CommittedEntry, DurableError, EntityExecutor, StorageError, SubmitOutcome,
@@ -503,6 +503,69 @@ where
         Ok(executed)
     }
 
+    /// Transfer ownership of `entity_key` from a failed or partitioned owner onto this node
+    /// via quorum-fenced `Command::Recover`, incrementing the owner epoch so any late work
+    /// from the previous owner is strictly rejected (`A02`).
+    pub async fn recover_owner(&self, entity_key: &str) -> Result<Owner, DurableError> {
+        let shard = self.shard_for(entity_key);
+        let key = self.chat_key(entity_key);
+        let Some(view) = self
+            .node
+            .read_chat_quorum(shard, key.clone(), self.deadline)
+            .await
+            .map_err(map_cluster_err)?
+        else {
+            return Err(DurableError::NotFound);
+        };
+        let Some((node, boot, epoch)) = view.owner else {
+            match self
+                .node
+                .propose(
+                    shard,
+                    Command::Claim {
+                        key,
+                        worker: self.node.worker(),
+                    },
+                    self.deadline,
+                )
+                .await
+                .map_err(map_cluster_err)?
+            {
+                Outcome::Owned(owner) => return Ok(owner),
+                _ => return Err(DurableError::StaleOwner),
+            }
+        };
+        if node == self.node.worker().node && boot == self.node.worker().boot {
+            return Ok(Owner {
+                worker: self.node.worker(),
+                epoch,
+            });
+        }
+        let old_owner = Owner {
+            worker: Worker { node, boot },
+            epoch,
+        };
+        match self
+            .node
+            .propose(
+                shard,
+                Command::Recover {
+                    key,
+                    owner: old_owner,
+                    to: self.node.worker(),
+                    done: view.done,
+                },
+                self.deadline,
+            )
+            .await
+            .map_err(map_cluster_err)?
+        {
+            Outcome::Owned(new_owner) => Ok(new_owner),
+            Outcome::Rejected(Rejection::Stale) => Err(DurableError::StaleOwner),
+            _ => Err(DurableError::Conflict),
+        }
+    }
+
     /// Claim ownership if unowned and execute all pending queued turns for `entity_key`
     /// owned by this node.
     ///
@@ -583,16 +646,33 @@ where
             }
         }
 
-        let committed = self.committed_from(entity_key, seq).await?;
-        if let Some(entry) = committed.into_iter().find(|c| c.seq == seq) {
-            let reply = entry.payloads.into_iter().next();
-            return Ok(SubmitOutcome::Committed {
-                seq,
-                cursor: None,
-                event: None,
-                reply,
-                duplicate,
-            });
+        let shard = self.shard_for(entity_key);
+        let key = self.chat_key(entity_key);
+        if let Some(view) = self
+            .node
+            .read_chat_quorum(shard, key, self.deadline)
+            .await
+            .map_err(map_cluster_err)?
+        {
+            if let Some((_, payloads)) = view.committed.into_iter().find(|(s, _)| *s == seq) {
+                let reply = payloads.into_iter().next();
+                return Ok(SubmitOutcome::Committed {
+                    seq,
+                    cursor: None,
+                    event: None,
+                    reply,
+                    duplicate,
+                });
+            }
+            if view.done >= seq {
+                return Ok(SubmitOutcome::Committed {
+                    seq,
+                    cursor: None,
+                    event: None,
+                    reply: None,
+                    duplicate,
+                });
+            }
         }
 
         Ok(SubmitOutcome::Pending { seq })
