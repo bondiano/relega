@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "protocol_id": "relega-compare-v1",
+  "purpose": "Reproducible, apples-to-apples performance comparison rules for native Telegram and Discord SDKs (B01).",
+  "incomparable_tracks_policy": "Results from different tracks MUST NEVER be merged into one ranking table or normalized against each other.",
+  "warmup": {
+    "enabled": true,
+    "warmup_requests": 200,
+    "discard_warmup_metrics": true
+  },
+  "repeats": {
+    "min_runs": 5,
+    "report_raw_runs": true,
+    "summary_statistics": [
+      "median",
+      "min",
+      "max",
+      "iqr_pct"
+    ]
+  },
+  "required_version_metadata": [
+    "relega_version",
+    "relega_commit",
+    "competitor_name",
+    "competitor_version",
+    "runtime_version",
+    "rustc_version",
+    "os",
+    "cpu_model",
+    "ram_gb"
+  ],
+  "required_metrics": {
+    "throughput": [
+      "throughput_ops_s"
+    ],
+    "latency_ms": [
+      "p50",
+      "p95",
+      "p99",
+      "p99_9"
+    ],
+    "resources": [
+      "cpu_user_ms",
+      "cpu_sys_ms",
+      "peak_rss_kb"
+    ],
+    "integrity": [
+      "expected_replies",
+      "delivered_replies",
+      "dropped_updates",
+      "duplicate_replies",
+      "errors"
+    ]
+  },
+  "invalidation_rules": [
+    {
+      "id": "INV-REPLIES-MISSING",
+      "condition": "delivered_replies < expected_replies",
+      "reason": "Silent dropped replies or premature benchmark termination invalidates throughput numbers."
+    },
+    {
+      "id": "INV-DROPPED-UPDATES",
+      "condition": "dropped_updates > 0",
+      "reason": "Updates dropped before useful work completes cannot be compared against lossless runs."
+    },
+    {
+      "id": "INV-DUPLICATE-REPLIES",
+      "condition": "duplicate_replies > 0",
+      "reason": "Duplicate outgoing API calls indicate broken idempotency or double-ack bugs."
+    },
+    {
+      "id": "INV-ERRORS-NONZERO",
+      "condition": "errors > 0",
+      "reason": "Any unhandled HTTP/WS error invalidates the sample."
+    },
+    {
+      "id": "INV-SIGNATURE-DISABLED",
+      "condition": "signature_verification_enabled == false (for webhook / HTTP interactions tracks)",
+      "reason": "Disabling constant-time Telegram webhook secret or Discord Ed25519 verification breaks apples-to-apples security work."
+    },
+    {
+      "id": "INV-TOO-FEW-REPEATS",
+      "condition": "runs.len() < repeats.min_runs",
+      "reason": "Single-run numbers hide OS scheduling and GC variance; at least 5 repeated runs are mandatory."
+    },
+    {
+      "id": "INV-MISMATCHED-ACK-OR-PERSISTENCE",
+      "condition": "ack_boundary_differs || persistence_mode_differs",
+      "reason": "In-memory fire-and-forget cannot be ranked directly against durable fsynced or completion-barrier ACK modes."
+    }
+  ],
+  "tracks": [
+    {
+      "id": "telegram_webhook",
+      "channel": "telegram",
+      "transport": "webhook_http_post",
+      "comparable_with": [],
+      "useful_work": "70% /ping text message -> Bot API sendMessage + 30% callback_query -> Bot API answerCallbackQuery across N distinct chats",
+      "security_verification": "Mandatory constant-time X-Telegram-Bot-Api-Secret-Token verification on every HTTP POST",
+      "ack_boundaries": [
+        "ack_after_enqueue_bounded",
+        "ack_after_reply_complete"
+      ],
+      "persistence_modes": [
+        "memory",
+        "sqlite_wal"
+      ],
+      "competitors": [
+        "relega",
+        "teloxide",
+        "telers",
+        "paperplane-tg",
+        "grammy",
+        "aiogram"
+      ]
+    },
+    {
+      "id": "telegram_polling",
+      "channel": "telegram",
+      "transport": "get_updates_long_polling",
+      "comparable_with": [],
+      "useful_work": "70% /ping text message -> Bot API sendMessage + 30% callback_query -> Bot API answerCallbackQuery across N distinct chats",
+      "security_verification": "Authenticated Bot API token on every getUpdates / sendMessage / answerCallbackQuery call",
+      "ack_boundaries": [
+        "on_complete_barrier",
+        "in_memory_pipelined",
+        "durable_pipelined"
+      ],
+      "persistence_modes": [
+        "memory",
+        "sqlite_wal"
+      ],
+      "competitors": [
+        "relega",
+        "teloxide",
+        "telers",
+        "paperplane-tg",
+        "grammy",
+        "aiogram"
+      ]
+    },
+    {
+      "id": "discord_gateway",
+      "channel": "discord",
+      "transport": "websocket_gateway",
+      "comparable_with": [],
+      "useful_work": "Synthetic Gateway INTERACTION_CREATE (slash command + component interaction) -> REST interaction callback/followup across N distinct channels/guilds",
+      "security_verification": "Gateway HELLO/IDENTIFY/HEARTBEAT sequence tracking and session resume state",
+      "ack_boundaries": [
+        "initial_callback_within_3s_deadline",
+        "auto_defer_plus_followup"
+      ],
+      "persistence_modes": [
+        "memory",
+        "sqlite_wal"
+      ],
+      "competitors": [
+        "relega-discord",
+        "poise-serenity",
+        "twilight"
+      ]
+    },
+    {
+      "id": "discord_http_interactions",
+      "channel": "discord",
+      "transport": "http_interactions_webhook",
+      "comparable_with": [],
+      "useful_work": "Synthetic HTTP POST Interaction (PING + APPLICATION_COMMAND + MESSAGE_COMPONENT) -> signed JSON HTTP 200 response or followup",
+      "security_verification": "Mandatory Ed25519 X-Signature-Ed25519 + X-Signature-Timestamp cryptographic verification on every request",
+      "ack_boundaries": [
+        "sync_http_200_interaction_response",
+        "deferred_http_200_plus_followup"
+      ],
+      "persistence_modes": [
+        "memory",
+        "sqlite_wal"
+      ],
+      "competitors": [
+        "relega-discord",
+        "twilight"
+      ]
+    }
+  ]
+}
