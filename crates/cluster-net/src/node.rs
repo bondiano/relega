@@ -82,8 +82,8 @@ const MAX_FORWARD_IN_FLIGHT: usize = 4;
 const FORWARD_FAST_DISK_MAX_YIELDS: usize = 8;
 const FORWARD_BATCH_COALESCE_US: u64 = 80;
 const FORWARD_BATCHER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-const MULTI_SHARD_BATCH_WINDOW_MAX_US: u64 = 6_000;
-const MULTI_SHARD_BATCH_MIN_LINGER_MAX_US: u64 = 1_000;
+const MULTI_SHARD_BATCH_WINDOW_MAX_US: u64 = 10_000;
+const MULTI_SHARD_BATCH_MIN_LINGER_MAX_US: u64 = 2_000;
 const MAX_CHUNK_TRANSFERS: usize = 64;
 const MAX_CHUNK_TRANSFERS_PER_PEER: usize = 8;
 const MAX_TOTAL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -5206,11 +5206,17 @@ async fn run_shard_opaque_applier(
                 }
                 let last_slot = slot_cmds.last().map_or(0, |(s, _)| *s);
                 let fast_disk = node.disk_pool.ewma_fsync_us() < FAST_FSYNC_THRESHOLD_US;
-                // Inline non-blocking `redb` applies on single-shard nodes or fast-fdatasync hosts
-                // (Linux NVMe/page-cache) to eliminate `spawn_blocking` handoff jitter, while
-                // offloading multi-shard slow-`F_FULLFSYNC` hosts so concurrent `pwrite` commits
-                // never stall Tokio async workers or shatter `MultiShardBatchBarrier` lockstep.
-                let apply_res = if (node.group_wal.is_none() || fast_disk)
+                let shard_count = node
+                    .shards
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len();
+                // Inline non-blocking `redb` applies on single-shard nodes or small-shard
+                // fast-fdatasync hosts (<= 16 shards) to eliminate `spawn_blocking` handoff
+                // jitter, while offloading large multi-shard sets (>= 32 shards) and slow-disk
+                // hosts so 64+ concurrent `redb::commit()` calls never starve Tokio async
+                // consensus loops or shatter `MultiShardBatchBarrier` lockstep.
+                let apply_res = if (node.group_wal.is_none() || (fast_disk && shard_count <= 16))
                     && engine.apply_is_nonblocking(shard, last_slot)
                 {
                     Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
@@ -6225,10 +6231,10 @@ fn multi_shard_coalesce_timings(
 ) -> (Duration, Duration) {
     let target_u64 = u64::try_from(target).unwrap_or(64);
     let min_window = if target >= 32 {
-        // 64-shard waves spread `redb` applies across ~3-4 ms on 4-vCPU hosts; keep the
+        // 64-shard waves spread 192 `redb` commits across ~6-9 ms on 4-vCPU hosts; keep the
         // barrier ceiling wide enough for all shards to settle (early release still fires
         // immediately once `settled_shards.len() >= target` and `min_linger` elapses).
-        4_000
+        9_000
     } else if fast_disk {
         target_u64.saturating_mul(100).clamp(800, 1_800)
     } else {
@@ -6243,7 +6249,11 @@ fn multi_shard_coalesce_timings(
                 .clamp(min_window, MULTI_SHARD_BATCH_WINDOW_MAX_US),
         )
     };
-    let min_linger_floor = target_u64.saturating_mul(20).clamp(350, 1_000);
+    let min_linger_floor = if target >= 32 {
+        1_800
+    } else {
+        target_u64.saturating_mul(20).clamp(350, 1_000)
+    };
     let min_linger = if fsync_us == 0 {
         Duration::from_micros(min_linger_floor)
     } else {
