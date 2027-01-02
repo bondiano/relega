@@ -78,7 +78,7 @@ const SINGLE_SHARD_REMOTE_COALESCE_MAX_US: u64 = 900;
 const REMOTE_FORWARD_BURST_WINDOW: Duration = Duration::from_millis(50);
 const MAX_FORWARD_BATCH: usize = 64;
 const MAX_FORWARD_BATCH_BYTES: usize = 128 * 1024;
-const MAX_FORWARD_IN_FLIGHT: usize = 2;
+const MAX_FORWARD_IN_FLIGHT: usize = 4;
 const FORWARD_FAST_DISK_MAX_YIELDS: usize = 6;
 const FORWARD_BATCH_COALESCE_US: u64 = 80;
 const FORWARD_BATCHER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -6216,6 +6216,37 @@ fn drain_ready_proposals(
     }
 }
 
+fn multi_shard_coalesce_timings(
+    target: usize,
+    fsync_us: u64,
+    fast_disk: bool,
+) -> (Duration, Duration) {
+    let target_u64 = u64::try_from(target).unwrap_or(64);
+    let min_window = if fast_disk {
+        target_u64.saturating_mul(20).clamp(500, 1_200)
+    } else {
+        target_u64.saturating_mul(35).clamp(600, 2_500)
+    };
+    let window = if fsync_us == 0 {
+        Duration::from_micros(min_window)
+    } else {
+        Duration::from_micros(
+            fsync_us
+                .saturating_mul(2)
+                .clamp(min_window, MULTI_SHARD_BATCH_WINDOW_MAX_US),
+        )
+    };
+    let min_linger_floor = target_u64.saturating_mul(12).clamp(250, 800);
+    let min_linger = if fsync_us == 0 {
+        Duration::from_micros(min_linger_floor)
+    } else {
+        Duration::from_micros(
+            (fsync_us / 2).clamp(min_linger_floor, MULTI_SHARD_BATCH_MIN_LINGER_MAX_US),
+        )
+    };
+    (window, min_linger)
+}
+
 /// Returns `true` when a steady-leader small admit batch should defer launch and wait for
 /// siblings (either via [`MultiShardBatchBarrier`] or single-shard `BATCH_COALESCE_DELAY`).
 fn should_coalesce_small_batch(
@@ -6225,7 +6256,14 @@ fn should_coalesce_small_batch(
     remote_burst_active: bool,
 ) -> bool {
     let fsync_us = node.disk_pool.ewma_fsync_us();
+    let fast_disk = fsync_us > 0 && fsync_us < FAST_FSYNC_THRESHOLD_US;
     if node.group_wal.is_none() {
+        // On fast fdatasync/NVMe hosts (<2 ms), never sleep on Tokio's 1 ms timer wheel to
+        // re-coalesce an already-batched remote burst: launch immediately and let subsequent
+        // arrivals coalesce naturally while `has_pending_write()` is active.
+        if fast_disk && remote_burst_active {
+            return false;
+        }
         let slow_disk_remote = remote_burst_active && fsync_us >= FAST_FSYNC_THRESHOLD_US;
         let delay = if slow_disk_remote {
             Duration::from_micros((fsync_us / 2).clamp(
@@ -6248,24 +6286,7 @@ fn should_coalesce_small_batch(
         .unwrap_or_else(PoisonError::into_inner)
         .len()
         .clamp(2, 64);
-    let min_window = u64::try_from(target)
-        .unwrap_or(64)
-        .saturating_mul(35)
-        .clamp(600, 2_500);
-    let window = if fsync_us == 0 {
-        Duration::from_micros(min_window)
-    } else {
-        Duration::from_micros(
-            fsync_us
-                .saturating_mul(2)
-                .clamp(min_window, MULTI_SHARD_BATCH_WINDOW_MAX_US),
-        )
-    };
-    let min_linger = if fsync_us == 0 {
-        Duration::from_micros(150)
-    } else {
-        Duration::from_micros((fsync_us / 2).clamp(150, MULTI_SHARD_BATCH_MIN_LINGER_MAX_US))
-    };
+    let (window, min_linger) = multi_shard_coalesce_timings(target, fsync_us, fast_disk);
     let is_settled =
         driver.in_flight.is_empty() && driver.applier_in_flight.load(Ordering::Relaxed) == 0;
     if let Some(mut ticket) = driver.batch_barrier {

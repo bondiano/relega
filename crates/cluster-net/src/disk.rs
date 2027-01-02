@@ -2036,12 +2036,16 @@ fn run_disk_pool_worker(
         if group_wal.is_some() && first_groupable && sync_jobs > 0 && sync_jobs < coalesce_target {
             let fsync_us = ewma_fsync_us.load(Ordering::Relaxed);
             let cap_us = if coalesce_target >= 32 { 4_500 } else { 2_000 };
+            let min_us = u64::try_from(coalesce_target)
+                .unwrap_or(64)
+                .saturating_mul(25)
+                .clamp(400, 1_600);
             let max_us = if fsync_us == 0 {
-                500
+                min_us
             } else {
-                fsync_us.saturating_mul(2).clamp(400, cap_us)
+                fsync_us.saturating_mul(2).clamp(min_us, cap_us)
             };
-            let idle_us = (max_us / 3).clamp(120, cap_us / 3);
+            let idle_us = (max_us / 3).clamp(250, cap_us / 3);
             let deadline = Instant::now() + Duration::from_micros(max_us);
             let idle_gap = Duration::from_micros(idle_us);
             while sync_jobs < coalesce_target && batch.len() < MAX_DRAIN {
