@@ -15,12 +15,20 @@ workspace = true
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
 clap.workspace = true
+ed25519-dalek.workspace = true
+futures-util = { version = "0.3", features = ["sink"] }
 hmac.workspace = true
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-relega-axum = { workspace = true, features = ["telegram"] }
+relega-axum = { workspace = true, features = ["telegram", "discord"] }
+relega-discord = { workspace = true, default-features = false }
+relega-discord-cache.workspace = true
+relega-discord-client.workspace = true
+relega-discord-gateway.workspace = true
+relega-discord-reqwest.workspace = true
+relega-discord-types.workspace = true
 relega-telegram-client = { workspace = true, features = ["std"] }
 relega-cluster.workspace = true
 relega-core = { workspace = true, features = ["std", "telegram"] }
@@ -41,6 +49,7 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true

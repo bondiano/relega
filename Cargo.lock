@@ -3985,6 +3985,8 @@ version = "0.4.0"
 dependencies = [
  "axum",
  "clap",
+ "ed25519-dalek",
+ "futures-util",
  "hmac",
  "http",
  "http-body-util",
@@ -3994,6 +3996,12 @@ dependencies = [
  "relega-axum",
  "relega-cluster",
  "relega-core",
+ "relega-discord",
+ "relega-discord-cache",
+ "relega-discord-client",
+ "relega-discord-gateway",
+ "relega-discord-reqwest",
+ "relega-discord-types",
  "relega-flow",
  "relega-i18n",
  "relega-macros",
@@ -4012,6 +4020,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

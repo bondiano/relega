@@ -1502,12 +1502,20 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                 "normal",
                 "axum"
                     | "clap"
+                    | "ed25519-dalek"
+                    | "futures-util"
                     | "hmac"
                     | "http"
                     | "http-body-util"
                     | "hyper"
                     | "hyper-util"
                     | "relega-axum"
+                    | "relega-discord"
+                    | "relega-discord-cache"
+                    | "relega-discord-client"
+                    | "relega-discord-gateway"
+                    | "relega-discord-reqwest"
+                    | "relega-discord-types"
                     | "relega-telegram-client"
                     | "relega-cluster"
                     | "relega-core"
@@ -1528,6 +1536,7 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     | "tempfile"
                     | "thiserror"
                     | "tokio"
+                    | "tokio-tungstenite"
             ) | ("dev", "pretty_assertions")
         )),
         _ => None,

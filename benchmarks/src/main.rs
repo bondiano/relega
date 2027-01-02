@@ -4,11 +4,14 @@
 
 use std::error::Error;
 use std::fs;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use relega_bench::compare_report::{MIN_PROTOCOL_REPEATS, aggregate_directory};
+use relega_bench::discord_bench::{DiscordBenchOptions, run_discord_compare};
 use relega_bench::fixtures::{callback_update_json, text_update_json};
 use relega_bench::internal::run_internal_suite;
 use relega_bench::mock_api::{MockApiConfig, MockBotApiServer, NetworkProfile, TrafficClass};
@@ -116,6 +119,33 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Aggregate and validate raw comparative benchmark `*.run.json` files under B01 rules
+    Aggregate {
+        /// Directory containing raw `*.run.json` sample files
+        #[arg(long)]
+        input: PathBuf,
+        /// Minimum valid repeats required per ranked group
+        #[arg(long, default_value_t = MIN_PROTOCOL_REPEATS)]
+        min_repeats: usize,
+        /// Optional path to write aggregated JSON summary
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Run synthetic Discord Gateway (app & transport separately) and Ed25519 HTTP Interactions benchmarks (D05)
+    DiscordBench {
+        /// Discarded warmup interactions per track
+        #[arg(long, default_value_t = 40)]
+        warmup: usize,
+        /// Measured interactions per repeat
+        #[arg(long, default_value_t = 200)]
+        count: usize,
+        /// Number of repeats per track (`>= 5` for B01 compliance)
+        #[arg(long, default_value_t = 5)]
+        repeats: usize,
+        /// Optional path to write structured JSON report
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -189,6 +219,10 @@ struct CombinedReport {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level CLI subcommand dispatcher for internal, scenarios, mock, aggregate, and discord-bench"
+)]
 async fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     match cli.command {
@@ -282,6 +316,57 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 json,
             })
             .await?;
+        }
+        Command::Aggregate {
+            input,
+            min_repeats,
+            json,
+        } => {
+            let report = aggregate_directory(&input, min_repeats).map_err(io::Error::other)?;
+            println!(
+                "B01 aggregation complete: {} ranked track buckets, {} disqualified entries",
+                report.ranked_tracks.len(),
+                report.disqualified.len()
+            );
+            if let Some(path) = json {
+                write_json(&path, &report)?;
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        }
+        Command::DiscordBench {
+            warmup,
+            count,
+            repeats,
+            json,
+        } => {
+            let report = run_discord_compare(DiscordBenchOptions {
+                warmup,
+                count,
+                repeats,
+            })
+            .await
+            .map_err(io::Error::other)?;
+            println!(
+                "D05 Discord benchmark complete:\n  \
+                 Gateway App (vs Poise/Serenity):   median={:.1} ops/s, p99={:.2} ms, <=3s={:.1}%, reconnect_drops={}\n  \
+                 Gateway Transport (vs Twilight):   median={:.1} ops/s, p99={:.2} ms, <=3s={:.1}%, reconnect_drops={}\n  \
+                 HTTP Interactions (Ed25519):       median={:.1} ops/s, p99={:.2} ms, <=3s={:.1}%",
+                report.gateway_app.throughput_ops_s.median,
+                report.gateway_app.completion_p99_ms.median,
+                report.gateway_app.min_initial_ack_within_3s_ratio * 100.0,
+                report.gateway_app.total_reconnect_drops,
+                report.gateway_transport.throughput_ops_s.median,
+                report.gateway_transport.completion_p99_ms.median,
+                report.gateway_transport.min_initial_ack_within_3s_ratio * 100.0,
+                report.gateway_transport.total_reconnect_drops,
+                report.http_interactions.throughput_ops_s.median,
+                report.http_interactions.completion_p99_ms.median,
+                report.http_interactions.min_initial_ack_within_3s_ratio * 100.0,
+            );
+            if let Some(path) = json {
+                write_json(&path, &report)?;
+            }
         }
     }
     Ok(())

@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use relega_axum::webhook_router;
-use relega_core::bot::{Bot, Change, Program, Provides};
+use relega_core::bot::{Bot, Change, Context, Plugin, Program as _, Provides};
 use relega_core::messaging::DeliveryPolicy;
-use relega_core::router::{Command, Res, Router as BotRouter, Text, callback_prefix, command, text};
+use relega_core::router::{
+    Command, Res, Router as BotRouter, Text, callback_prefix, command, text,
+};
 use relega_sqlite::SqliteDurableHost;
 use relega_storage::{AdmitOutcome, AdmitRequest, DurableError, SystemClock};
 use relega_telegram_client::model::{CallbackQuery, MaybeInaccessibleMessage, Update};
@@ -121,12 +123,39 @@ async fn on_callback(
     Ok(Change::Handled)
 }
 
+struct ManualBenchPlugin;
+
+impl Plugin<(), ClientError<TransportError>, Deps> for ManualBenchPlugin {
+    async fn handle(
+        &self,
+        ctx: Context<'_, (), Deps>,
+    ) -> Result<Change<()>, ClientError<TransportError>> {
+        let api: &Telegram = ctx.deps.provide();
+        if let Some(cb) = ctx.update.callback_query.as_deref() {
+            if cb.data.as_deref().is_some_and(|d| d.starts_with("act:")) {
+                let _ = api.execute(AnswerCallbackQuery::new(cb.id.clone())).await?;
+                return Ok(Change::Handled);
+            }
+            return Ok(Change::Pass);
+        }
+        if let Some(msg) = ctx.update.message.as_deref()
+            && msg.text.is_some()
+        {
+            let target = ChatTarget::new(msg.chat.id);
+            let _ = api.execute(SendMessage::to_target(&target, "pong")).await?;
+            return Ok(Change::Handled);
+        }
+        Ok(Change::Pass)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let token = env::var("BOT_TOKEN").unwrap_or_else(|_| String::from("123456:relega_bench_token"));
     let api_base =
         env::var("API_BASE_URL").unwrap_or_else(|_| String::from("http://127.0.0.1:8081"));
     let mode = env::var("MODE").unwrap_or_else(|_| String::from("webhook"));
+    let routing_style = env::var("ROUTING_STYLE").unwrap_or_else(|_| String::from("declarative"));
     let secret =
         env::var("WEBHOOK_SECRET").unwrap_or_else(|_| String::from("relega-bench-secret-token"));
     let listen: SocketAddr = env::var("WEBHOOK_LISTEN")
@@ -143,17 +172,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
     let api: Telegram = Client::new(transport);
 
-    let router = BotRouter::new()
-        .on(command("ping"), on_cmd)
-        .on(text(), on_text)
-        .on(callback_prefix("act:"), on_callback);
-    let program = Bot::new(Deps { api: api.clone() }).plugin(router);
+    if routing_style == "manual" {
+        run_server(mode, api, ManualBenchPlugin, secret, listen, max_in_flight).await
+    } else {
+        let router = BotRouter::new()
+            .on(command("ping"), on_cmd)
+            .on(text(), on_text)
+            .on(callback_prefix("act:"), on_callback);
+        run_server(mode, api, router, secret, listen, max_in_flight).await
+    }
+}
+
+async fn run_server<P>(
+    mode: String,
+    api: Telegram,
+    plugin: P,
+    secret: String,
+    listen: SocketAddr,
+    max_in_flight: usize,
+) -> Result<(), Box<dyn Error>>
+where
+    P: Plugin<(), ClientError<TransportError>, Deps> + Send + Sync + 'static,
+{
+    let program = Bot::new(Deps { api: api.clone() }).plugin(plugin);
     let actors = Registry::new(program, || ())
         .max_actors(2_048)
         .max_in_flight(max_in_flight)
         .mailbox_capacity(256)
         .start()?;
-
     match mode.as_str() {
         "polling" => {
             let mut polling = Polling::new(api, actors)
