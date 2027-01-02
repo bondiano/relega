@@ -5211,12 +5211,12 @@ async fn run_shard_opaque_applier(
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .len();
-                // Inline non-blocking `redb` applies on single-shard nodes or small-shard
-                // fast-fdatasync hosts (<= 16 shards) to eliminate `spawn_blocking` handoff
-                // jitter, while offloading large multi-shard sets (>= 32 shards) and slow-disk
-                // hosts so 64+ concurrent `redb::commit()` calls never starve Tokio async
-                // consensus loops or shatter `MultiShardBatchBarrier` lockstep.
-                let apply_res = if (node.group_wal.is_none() || (fast_disk && shard_count <= 16))
+                // Inline non-blocking `redb` applies only on single-shard / tiny-shard (<= 4)
+                // fast-fdatasync hosts to eliminate `spawn_blocking` handoff jitter, while
+                // offloading multi-shard sets (>= 8 shards) and slow-disk hosts so 48-192
+                // concurrent `redb::commit()` calls never starve Tokio async consensus loops
+                // or shatter `MultiShardBatchBarrier` lockstep.
+                let apply_res = if (node.group_wal.is_none() || (fast_disk && shard_count <= 4))
                     && engine.apply_is_nonblocking(shard, last_slot)
                 {
                     Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
@@ -6235,6 +6235,10 @@ fn multi_shard_coalesce_timings(
         // barrier ceiling wide enough for all shards to settle (early release still fires
         // immediately once `settled_shards.len() >= target` and `min_linger` elapses).
         9_000
+    } else if target >= 16 {
+        // 16-shard waves run 48 concurrent `redb` commits; keep lockstep intact across 4-vCPU
+        // hosts while releasing early as soon as all 16 shards settle.
+        3_500
     } else if fast_disk {
         target_u64.saturating_mul(100).clamp(800, 1_800)
     } else {
@@ -6251,6 +6255,8 @@ fn multi_shard_coalesce_timings(
     };
     let min_linger_floor = if target >= 32 {
         1_800
+    } else if target >= 16 {
+        700
     } else {
         target_u64.saturating_mul(20).clamp(350, 1_000)
     };

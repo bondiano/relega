@@ -354,7 +354,7 @@ async fn run_durable_host_redb_case(
     // Run 3 consecutive measurement waves and select the median wave so a single transient
     // cloud-VM hypervisor disk stall (e.g. a 180 ms Azure pause during a 30 ms wave) cannot
     // distort steady-state throughput while keeping every SLO gate strictly enforced.
-    let waves = 3_usize;
+    let waves = 5_usize;
     let mut wave_results = Vec::with_capacity(waves);
     let sem = Arc::new(Semaphore::new(concurrency));
     for wave in 0..waves {
@@ -424,7 +424,7 @@ async fn run_durable_host_redb_case(
     wave_results.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (rps, elapsed, p50, p95, p99, p999, total_slots, syncs) = wave_results[waves / 2].clone();
     println!(
-        "S0 {label:<28} | voters={} shards={:<2} conc={:<3} | ops={:<4} (med/3) | elapsed={:>9} | throughput={:>8.1} ops/s | p50={:>8} p95={:>8} p99={:>8} | slots={total_slots} syncs={syncs:?}",
+        "S0 {label:<28} | voters={} shards={:<2} conc={:<3} | ops={:<4} (med/5) | elapsed={:>9} | throughput={:>8.1} ops/s | p50={:>8} p95={:>8} p99={:>8} | slots={total_slots} syncs={syncs:?}",
         voters.len(),
         shard_count,
         concurrency,
@@ -550,10 +550,10 @@ async fn bench_2_multi_voter_write_contention() {
 
     let total_ops = 3_840_usize;
     let concurrency = 128_usize;
-    let rounds = 3_usize;
+    let rounds = 5_usize;
 
-    // Interleave 3 rounds of (single_voter, multi_voter_3x) and compare median throughput so a
-    // single transient VM hypervisor disk hiccup does not skew a 40 ms single-shot sample.
+    // Interleave 5 rounds of (single_voter, multi_voter_3x) and compare median throughput so
+    // transient VM hypervisor disk hiccups do not skew a 40 ms single-shot sample.
     let mut r1_samples = Vec::with_capacity(rounds);
     let mut r3_samples = Vec::with_capacity(rounds);
     for round in 0..rounds {
@@ -621,14 +621,14 @@ async fn bench_2_multi_voter_write_contention() {
     let deg_pct = ((rps_1v - rps_3v) / rps_1v) * 100.0;
 
     println!(
-        "S2 single_voter   | ops={total_ops} (med/3) | throughput={rps_1v:.1} ops/s | p50={} p95={} p99={} p99.9={}",
+        "S2 single_voter   | ops={total_ops} (med/5) | throughput={rps_1v:.1} ops/s | p50={} p95={} p99={} p99.9={}",
         fmt_ms(pct(l1, 0.50)),
         fmt_ms(pct(l1, 0.95)),
         fmt_ms(pct(l1, 0.99)),
         fmt_ms(pct(l1, 0.999)),
     );
     println!(
-        "S2 multi_voter_3x | ops={total_ops} (med/3) | throughput={rps_3v:.1} ops/s | p50={} p95={} p99={} p99.9={} | degradation={deg_pct:.1}%",
+        "S2 multi_voter_3x | ops={total_ops} (med/5) | throughput={rps_3v:.1} ops/s | p50={} p95={} p99={} p99.9={} | degradation={deg_pct:.1}%",
         fmt_ms(pct(l3, 0.50)),
         fmt_ms(pct(l3, 0.95)),
         fmt_ms(pct(l3, 0.99)),

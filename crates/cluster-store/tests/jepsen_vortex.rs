@@ -2713,7 +2713,10 @@ async fn jepsen_live_rolling_upgrade_v3_to_v4_five_os_processes() {
         let h = host.clone();
         tokio::spawn(async move {
             let mut i = 0_u64;
-            while !stop.load(Ordering::Relaxed) || i < 20 {
+            while (!stop.load(Ordering::Relaxed)
+                || keys.lock().unwrap_or_else(PoisonError::into_inner).len() < 20)
+                && i < 400
+            {
                 i += 1;
                 let addr = format!("upgrade:k{i:04}");
                 if let Ok(AdmitOutcome::Accepted { seq, .. }) = h

@@ -341,8 +341,8 @@ pub enum RedbDurabilityMode {
 impl Default for RedbDurabilityMode {
     fn default() -> Self {
         Self::WalBackedCheckpoint {
-            checkpoint_interval: Duration::from_secs(1),
-            checkpoint_slots: 256,
+            checkpoint_interval: Duration::from_secs(5),
+            checkpoint_slots: 512,
         }
     }
 }
