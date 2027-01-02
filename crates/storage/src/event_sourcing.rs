@@ -7,7 +7,7 @@ use relega_core::domain::Aggregate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::durable::{DurableError, DurableHost, StreamCheckpoint, StreamEvent};
+use crate::durable::{DurableError, DurableHost, StreamCheckpoint, StreamEvent, SubscriptionPoll};
 
 const CRC32_SLICE8: [[u32; 256]; 8] = {
     let mut tables = [[0_u32; 256]; 8];
@@ -685,6 +685,71 @@ impl EventSourcedReplayEngine {
             .await?;
         Ok(report)
     }
+}
+
+/// Pure, duplicate-safe read-model projection sink folded from committed durable stream events
+/// (`X03`).
+pub trait ProjectionApplier<E> {
+    /// Fold one committed fact at `(stream_id, position)`.
+    ///
+    /// Returns `true` if newly applied, or `false` if `(stream_id, position)` was a duplicate.
+    fn apply_fact(&mut self, stream_id: &str, position: u64, event: &E) -> bool;
+}
+
+/// Summary of replaying a durable fact stream into a pure read-model projection (`X03`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectionReplayReport {
+    /// Total stream events inspected.
+    pub inspected: usize,
+    /// Newly applied events.
+    pub applied: usize,
+    /// Duplicate events skipped idempotently.
+    pub duplicates_skipped: usize,
+    /// Highest stream position observed (`0` if stream was empty).
+    pub last_position: u64,
+}
+
+/// Replay committed facts from `stream_id` starting after `after_position` through `codec`
+/// into `projection` with zero mutations to the write-side aggregate or host.
+///
+/// # Errors
+/// Returns [`EventSourcingError`] if reading the stream or decoding any fact fails.
+pub async fn replay_fact_stream<H, E, C, P>(
+    host: &H,
+    stream_id: &str,
+    after_position: u64,
+    codec: &C,
+    projection: &mut P,
+) -> Result<ProjectionReplayReport, EventSourcingError>
+where
+    H: DurableHost,
+    C: FactCodec<E>,
+    P: ProjectionApplier<E>,
+{
+    let events = match host
+        .read_stream_after(stream_id, after_position, usize::MAX)
+        .await?
+    {
+        SubscriptionPoll::Events(events) => events,
+        SubscriptionPoll::Gap { report, .. } => {
+            return Err(EventSourcingError::HistoryGap {
+                expected: report.expected_next,
+                found: Some(report.earliest_available),
+            });
+        }
+    };
+    let mut report = ProjectionReplayReport::default();
+    for ev in events {
+        let decoded = codec.decode_version(ev.schema_version, &ev.payload)?;
+        report.inspected += 1;
+        report.last_position = report.last_position.max(ev.position);
+        if projection.apply_fact(&ev.stream_id, ev.position, &decoded) {
+            report.applied += 1;
+        } else {
+            report.duplicates_skipped += 1;
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

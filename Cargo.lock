@@ -4653,7 +4653,13 @@ dependencies = [
  "relega-cluster",
  "relega-core",
  "relega-macros",
+ "relega-sqlite",
+ "relega-storage",
+ "relega-tokio",
  "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

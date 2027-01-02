@@ -7,6 +7,7 @@ extern crate alloc;
 mod profile;
 
 pub mod group;
+pub mod reservation;
 
 use alloc::format;
 use alloc::string::String;

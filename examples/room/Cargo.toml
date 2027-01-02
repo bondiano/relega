@@ -29,5 +29,19 @@ test = true
 name = "cbor_device"
 required-features = ["cbor-fixtures"]
 
+[[test]]
+name = "booking_actor"
+required-features = ["serde"]
+
+[[example]]
+name = "booking_actor"
+required-features = ["serde"]
+
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 relega-cluster.workspace = true
+relega-sqlite.workspace = true
+relega-storage.workspace = true
+relega-tokio = { workspace = true, default-features = false, features = ["serde", "storage"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

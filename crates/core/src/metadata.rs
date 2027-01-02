@@ -9,6 +9,9 @@ use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use crate::domain::{DomainContract, EffectClass};
 
 /// Bitmask representing interest in every possible event (opaque or non-Telegram).
 pub const ALL_UPDATE_MASK: u64 = u64::MAX;
@@ -182,6 +185,458 @@ impl ProgramTopology {
         }
         warnings
     }
+}
+
+// ============================================================================
+// X02: Telegram-independent Application Metadata (Owners, Commands, Events,
+// Effects, ProgramTopology Routes, and Explicit Dynamic Edge Markers)
+// ============================================================================
+
+/// Static vs dynamic resolution marker for application routes and dependency edges (`X02`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EdgeResolution {
+    /// Statically resolved at assembly/compile time.
+    Static,
+    /// Dynamically resolved or opaque at runtime; carries an explicit diagnostic reason.
+    Dynamic {
+        /// Human-readable reason why static resolution is incomplete.
+        reason: String,
+    },
+}
+
+impl EdgeResolution {
+    /// Construct an explicit dynamic resolution marker.
+    #[must_use]
+    pub fn dynamic(reason: impl Into<String>) -> Self {
+        Self::Dynamic {
+            reason: reason.into(),
+        }
+    }
+
+    /// True when this edge or route could not be statically resolved.
+    #[must_use]
+    pub const fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic { .. })
+    }
+}
+
+/// Provenance of an edge in [`AppMetadata`] (separates declared contracts, code-extracted
+/// topology, and trace-observed runtime edges).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EdgeOrigin {
+    /// Explicitly declared by a [`DomainContract`] or application manifest.
+    Declared,
+    /// Statically extracted from [`ProgramTopology`] or Rust assembly metadata.
+    Extracted,
+    /// Observed dynamically from runtime execution traces or Observer snapshots.
+    Observed,
+}
+
+impl EdgeOrigin {
+    /// Stable lowercase wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::Extracted => "extracted",
+            Self::Observed => "observed",
+        }
+    }
+}
+
+/// Telegram-independent metadata describing one authoritative state owner (aggregate family).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OwnerMetadata {
+    /// Stable aggregate / domain name (e.g. `"support.case"` or `"booking.room"`).
+    pub name: String,
+    /// Exclusive [`crate::domain::Address::namespace`] integer.
+    pub namespace: u64,
+    /// Authoritative key / single-writer ownership description.
+    pub data_owner: String,
+    /// Command names handled by this owner.
+    pub commands: Vec<String>,
+    /// Immutable fact / event names emitted by this owner.
+    pub events: Vec<String>,
+    /// Allowed post-commit effect classes.
+    pub allowed_effects: Vec<String>,
+    /// Domain, execution, and data-access invariants.
+    pub invariants: Vec<String>,
+}
+
+impl OwnerMetadata {
+    /// Convert a static `#![no_std]` [`DomainContract`] into owned [`OwnerMetadata`].
+    #[must_use]
+    pub fn from_contract(contract: &DomainContract) -> Self {
+        Self {
+            name: String::from(contract.name),
+            namespace: contract.namespace,
+            data_owner: String::from(contract.data_owner),
+            commands: contract.commands.iter().map(|s| String::from(*s)).collect(),
+            events: contract.events.iter().map(|s| String::from(*s)).collect(),
+            allowed_effects: contract
+                .allowed_effects
+                .iter()
+                .map(|eff| String::from(effect_class_label(*eff)))
+                .collect(),
+            invariants: contract
+                .invariants
+                .iter()
+                .map(|s| String::from(*s))
+                .collect(),
+        }
+    }
+
+    fn canonicalize(&mut self) {
+        self.commands.sort();
+        self.commands.dedup();
+        self.events.sort();
+        self.events.dedup();
+        self.allowed_effects.sort();
+        self.allowed_effects.dedup();
+        self.invariants.sort();
+        self.invariants.dedup();
+    }
+}
+
+const fn effect_class_label(class: EffectClass) -> &'static str {
+    match class {
+        EffectClass::PureStateOnly => "pure_state_only",
+        EffectClass::CommittedOutboxJob => "committed_outbox_job",
+        EffectClass::DurableRevisionTimer => "durable_revision_timer",
+        EffectClass::DomainFactPublication => "domain_fact_publication",
+    }
+}
+
+/// Telegram-independent route summary extracted from a [`RouteDescriptor`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RouteMetadata {
+    /// Slash-joined route path (or handler name when unnamed).
+    pub path: String,
+    /// Optional scene stage name.
+    pub stage: Option<String>,
+    /// Registered Rust handler type name.
+    pub handler: String,
+    /// Whether enclosed by one or more `.run_if(...)` guards.
+    pub has_guard: bool,
+    /// Whether enclosed by `.authorize(...)`.
+    pub has_auth: bool,
+    /// Number of enclosing middleware layers.
+    pub layers: usize,
+    /// Explicit static vs dynamic resolution marker.
+    pub resolution: EdgeResolution,
+}
+
+impl RouteMetadata {
+    /// Extract transport-independent route metadata from a [`RouteDescriptor`].
+    #[must_use]
+    pub fn from_descriptor(desc: &RouteDescriptor) -> Self {
+        let raw_path = desc.path();
+        let path = if raw_path.is_empty() {
+            String::from(desc.handler)
+        } else {
+            raw_path
+        };
+        let resolution = if desc.is_opaque {
+            EdgeResolution::dynamic("opaque_matcher_or_fallback")
+        } else if desc.is_catch_all {
+            EdgeResolution::dynamic("catch_all_wildcard_route")
+        } else {
+            EdgeResolution::Static
+        };
+        Self {
+            path,
+            stage: desc.stage.clone(),
+            handler: String::from(desc.handler),
+            has_guard: desc.has_guard,
+            has_auth: desc.has_auth,
+            layers: desc.layers,
+            resolution,
+        }
+    }
+}
+
+/// Directed architectural edge between routes, owners, events, projections, or external effects.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AppEdge {
+    /// Source node identifier (e.g. `"route:booking/reserve"`, `"owner:booking.room"`).
+    pub from: String,
+    /// Target node identifier (e.g. `"owner:booking.room"`, `"effect:durable_revision_timer"`).
+    pub to: String,
+    /// Semantic relation label (e.g. `"dispatches"`, `"emits"`, `"triggers"`).
+    pub label: String,
+    /// Provenance of this edge (`Declared`, `Extracted`, or `Observed`).
+    pub origin: EdgeOrigin,
+    /// Explicit static vs dynamic resolution marker.
+    pub resolution: EdgeResolution,
+}
+
+/// Transport- and UI-independent architectural description of a Relega application (`X02`).
+///
+/// Works in `#![no_std]` (`alloc`) with zero Telegram, HTTP, or UI dependencies, and
+/// serializes to deterministic, byte-identical canonical JSON regardless of registration order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppMetadata {
+    /// Schema version of the canonical metadata document (`1`).
+    pub schema_version: u32,
+    /// Stable application name.
+    pub app_name: String,
+    /// Authoritative state owners (aggregates).
+    pub owners: Vec<OwnerMetadata>,
+    /// Extracted routes linked from [`ProgramTopology`].
+    pub routes: Vec<RouteMetadata>,
+    /// Directed edges connecting routes, owners, events, and effects.
+    pub edges: Vec<AppEdge>,
+}
+
+impl AppMetadata {
+    /// Create an empty [`AppMetadata`] manifest for `app_name`.
+    #[must_use]
+    pub fn new(app_name: impl Into<String>) -> Self {
+        Self {
+            schema_version: 1,
+            app_name: app_name.into(),
+            owners: Vec::new(),
+            routes: Vec::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    /// Register a state owner directly.
+    #[must_use]
+    pub fn with_owner(mut self, owner: OwnerMetadata) -> Self {
+        self.owners.push(owner);
+        self
+    }
+
+    /// Register a [`DomainContract`] as an owner together with its declared command/event/effect
+    /// edges.
+    #[must_use]
+    pub fn with_contract(mut self, contract: &DomainContract) -> Self {
+        let owner = OwnerMetadata::from_contract(contract);
+        let owner_node = alloc::format!("owner:{}", owner.name);
+        for cmd in &owner.commands {
+            self.edges.push(AppEdge {
+                from: alloc::format!("command:{}:{cmd}", owner.name),
+                to: owner_node.clone(),
+                label: String::from("handled_by"),
+                origin: EdgeOrigin::Declared,
+                resolution: EdgeResolution::Static,
+            });
+        }
+        for ev in &owner.events {
+            self.edges.push(AppEdge {
+                from: owner_node.clone(),
+                to: alloc::format!("event:{}:{ev}", owner.name),
+                label: String::from("emits"),
+                origin: EdgeOrigin::Declared,
+                resolution: EdgeResolution::Static,
+            });
+        }
+        for eff in &owner.allowed_effects {
+            self.edges.push(AppEdge {
+                from: owner_node.clone(),
+                to: alloc::format!("effect:{eff}"),
+                label: String::from("allows_effect"),
+                origin: EdgeOrigin::Declared,
+                resolution: EdgeResolution::Static,
+            });
+        }
+        self.owners.push(owner);
+        self
+    }
+
+    /// Attach extracted routes from [`ProgramTopology`], preserving explicit dynamic markers for
+    /// opaque or catch-all matchers.
+    #[must_use]
+    pub fn with_topology(mut self, topology: &ProgramTopology) -> Self {
+        for desc in &topology.routes {
+            let route = RouteMetadata::from_descriptor(desc);
+            self.edges.push(AppEdge {
+                from: alloc::format!("route:{}", route.path),
+                to: alloc::format!("handler:{}", route.handler),
+                label: String::from("routes_to"),
+                origin: EdgeOrigin::Extracted,
+                resolution: route.resolution.clone(),
+            });
+            self.routes.push(route);
+        }
+        self
+    }
+
+    /// Add an explicit architectural edge (static or dynamic).
+    #[must_use]
+    pub fn with_edge(mut self, edge: AppEdge) -> Self {
+        self.edges.push(edge);
+        self
+    }
+
+    /// Add an explicitly marked dynamic edge whose target or condition is only resolved at runtime.
+    #[must_use]
+    pub fn with_dynamic_edge(
+        self,
+        from: impl Into<String>,
+        to: impl Into<String>,
+        label: impl Into<String>,
+        origin: EdgeOrigin,
+        reason: impl Into<String>,
+    ) -> Self {
+        self.with_edge(AppEdge {
+            from: from.into(),
+            to: to.into(),
+            label: label.into(),
+            origin,
+            resolution: EdgeResolution::dynamic(reason),
+        })
+    }
+
+    /// Sort and deduplicate all owners, nested specs, routes, and edges into canonical order.
+    pub fn canonicalize(&mut self) {
+        for owner in &mut self.owners {
+            owner.canonicalize();
+        }
+        self.owners
+            .sort_by(|a, b| (a.namespace, &a.name).cmp(&(b.namespace, &b.name)));
+        self.owners.dedup();
+        self.routes.sort();
+        self.routes.dedup();
+        self.edges.sort();
+        self.edges.dedup();
+    }
+
+    /// Return a canonically sorted and deduplicated copy of this metadata.
+    #[must_use]
+    pub fn canonicalized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.canonicalize();
+        copy
+    }
+
+    /// Return all routes explicitly marked as dynamic/opaque.
+    #[must_use]
+    pub fn dynamic_routes(&self) -> Vec<&RouteMetadata> {
+        self.routes
+            .iter()
+            .filter(|r| r.resolution.is_dynamic())
+            .collect()
+    }
+
+    /// Return all edges explicitly marked as dynamic/unresolved.
+    #[must_use]
+    pub fn dynamic_edges(&self) -> Vec<&AppEdge> {
+        self.edges
+            .iter()
+            .filter(|e| e.resolution.is_dynamic())
+            .collect()
+    }
+
+    /// Serialize this metadata to deterministic, canonically ordered JSON (works in `#![no_std]`).
+    #[must_use]
+    pub fn to_canonical_json(&self) -> String {
+        let canon = self.canonicalized();
+        let mut out = String::new();
+        out.push_str("{\"app_name\":");
+        push_json_str(&mut out, &canon.app_name);
+        out.push_str(",\"edges\":[");
+        for (i, edge) in canon.edges.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"from\":");
+            push_json_str(&mut out, &edge.from);
+            out.push_str(",\"label\":");
+            push_json_str(&mut out, &edge.label);
+            out.push_str(",\"origin\":");
+            push_json_str(&mut out, edge.origin.as_str());
+            out.push_str(",\"resolution\":");
+            push_json_resolution(&mut out, &edge.resolution);
+            out.push_str(",\"to\":");
+            push_json_str(&mut out, &edge.to);
+            out.push('}');
+        }
+        out.push_str("],\"owners\":[");
+        for (i, owner) in canon.owners.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"allowed_effects\":");
+            push_json_str_list(&mut out, &owner.allowed_effects);
+            out.push_str(",\"commands\":");
+            push_json_str_list(&mut out, &owner.commands);
+            out.push_str(",\"data_owner\":");
+            push_json_str(&mut out, &owner.data_owner);
+            out.push_str(",\"events\":");
+            push_json_str_list(&mut out, &owner.events);
+            out.push_str(",\"invariants\":");
+            push_json_str_list(&mut out, &owner.invariants);
+            out.push_str(",\"name\":");
+            push_json_str(&mut out, &owner.name);
+            let _ = write!(out, ",\"namespace\":{}}}", owner.namespace);
+        }
+        out.push_str("],\"routes\":[");
+        for (i, route) in canon.routes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"handler\":");
+            push_json_str(&mut out, &route.handler);
+            let _ = write!(
+                out,
+                ",\"has_auth\":{},\"has_guard\":{},\"layers\":{},\"path\":",
+                route.has_auth, route.has_guard, route.layers
+            );
+            push_json_str(&mut out, &route.path);
+            out.push_str(",\"resolution\":");
+            push_json_resolution(&mut out, &route.resolution);
+            out.push_str(",\"stage\":");
+            match &route.stage {
+                Some(stage) => push_json_str(&mut out, stage),
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        let _ = write!(out, "],\"schema_version\":{}}}", canon.schema_version);
+        out
+    }
+}
+
+fn push_json_resolution(out: &mut String, res: &EdgeResolution) {
+    match res {
+        EdgeResolution::Static => out.push_str("{\"kind\":\"static\"}"),
+        EdgeResolution::Dynamic { reason } => {
+            out.push_str("{\"kind\":\"dynamic\",\"reason\":");
+            push_json_str(out, reason);
+            out.push('}');
+        }
+    }
+}
+
+fn push_json_str_list(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, item);
+    }
+    out.push(']');
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 #[cfg(feature = "telegram")]

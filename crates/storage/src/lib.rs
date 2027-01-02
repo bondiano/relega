@@ -48,9 +48,10 @@ pub use durable::{
 };
 pub use event_sourcing::{
     CheckpointState, CompactionReport, EventSourcedReplayEngine, EventSourcingError, FactCodec,
-    PruneBoundaryPlan, ReplayResult, ReplaySnapshot, RetentionPolicy, SnapshotCodec,
-    StreamRevisionGuard, SubscriberRetentionMode, VerifiedCheckpoint, address_stream_id,
-    compute_prune_boundary, crc32_ieee, replay_aggregate, validate_checkpoint_promotion,
+    ProjectionApplier, ProjectionReplayReport, PruneBoundaryPlan, ReplayResult, ReplaySnapshot,
+    RetentionPolicy, SnapshotCodec, StreamRevisionGuard, SubscriberRetentionMode,
+    VerifiedCheckpoint, address_stream_id, compute_prune_boundary, crc32_ieee, replay_aggregate,
+    replay_fact_stream, validate_checkpoint_promotion,
 };
 pub use execution::{
     AwakeableId, AwakeableRecord, AwakeableRegistry, AwakeableStatus, DurableExecutionEnvelope,

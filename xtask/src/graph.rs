@@ -1330,7 +1330,17 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
         "relega-room" => Some(
             matches!(
                 (kind, to),
-                ("normal", "relega-core" | "relega-macros") | ("dev", "relega-cluster")
+                ("normal", "relega-core" | "relega-macros")
+                    | (
+                        "dev",
+                        "relega-cluster"
+                            | "relega-sqlite"
+                            | "relega-storage"
+                            | "relega-tokio"
+                            | "serde_json"
+                            | "tempfile"
+                            | "tokio"
+                    )
             ) || (kind == "normal" && optional && to == "serde"),
         ),
         "relega-webchat" => Some(matches!(
