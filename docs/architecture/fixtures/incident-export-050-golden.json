@@ -1,0 +1,48 @@
+{
+  "format_version": 1,
+  "incident_id": "golden-050-revoked-note",
+  "case_kind": "revoked_access_delayed_internal_note",
+  "actor_key": "case:org-acme:golden-050",
+  "initial_state": {
+    "case_id": "golden-050",
+    "active_channels": ["slack:C-ESC"],
+    "customer_email": "[REDACTED]",
+    "api_token": "[REDACTED]"
+  },
+  "ordered_inputs": [
+    {
+      "seq": 1,
+      "clock_ms": 10000,
+      "kind": "QueueInternalNote",
+      "payload": {
+        "note_id": "note-golden-1",
+        "channel": "slack:C-ESC",
+        "note_body": "[REDACTED]"
+      }
+    },
+    {
+      "seq": 2,
+      "clock_ms": 10050,
+      "kind": "RevokeChannelAccess",
+      "payload": {
+        "channel": "slack:C-ESC",
+        "revoked_by": "op-lead"
+      }
+    }
+  ],
+  "clock_readings_ms": [10000, 10050, 10100],
+  "external_outcomes": [
+    {
+      "effect_id": "eff-golden-1",
+      "target": "slack:C-ESC",
+      "clock_ms": 10100,
+      "status": "Suppressed",
+      "response": {
+        "http_status": 200
+      }
+    }
+  ],
+  "required_dependencies": ["revocation_ledger", "stub_transport"],
+  "provided_dependencies": ["revocation_ledger", "stub_transport"],
+  "redacted_by_default": true
+}

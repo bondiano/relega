@@ -1,0 +1,29 @@
+{
+  "format_version": 1,
+  "source_backend": "sqlite",
+  "actors": [
+    {
+      "address": "room:golden-050",
+      "schema_version": 1,
+      "revision": 2,
+      "owner_id": "node-1",
+      "owner_epoch": 1,
+      "snapshot": [
+        123,
+        125
+      ],
+      "completed_seq": 2
+    }
+  ],
+  "inbox": [],
+  "receipts": [],
+  "outbox": [],
+  "domain_ops": {},
+  "streams": [],
+  "subscriptions": [],
+  "source_offsets": {
+    "tg:golden-050": 42
+  },
+  "schedules": [],
+  "crc32": 3201065303
+}

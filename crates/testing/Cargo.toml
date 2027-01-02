@@ -64,6 +64,10 @@ name = "three_level_course_and_atlas"
 required-features = ["dialog"]
 
 [[test]]
+name = "external_arch_tools_acceptance"
+required-features = ["dialog"]
+
+[[test]]
 name = "discord_conversation"
 required-features = ["discord"]
 
