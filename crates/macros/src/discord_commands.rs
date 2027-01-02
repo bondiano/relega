@@ -2,7 +2,10 @@
 //! `#[derive(SlashChoice)]`, and `#[derive(ContextCommands)]`.
 
 use std::collections::BTreeSet;
+use std::env;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
 use proc_macro::{Delimiter, Group, Literal, Span, TokenStream, TokenTree};
 
@@ -12,6 +15,52 @@ const MAX_COMMAND_NAME_LEN: usize = 32;
 const MAX_DESCRIPTION_LEN: usize = 100;
 const MAX_OPTIONS: usize = 25;
 const MAX_CHOICES: usize = 25;
+
+/// Resolve the default Discord facade path for the invoking crate:
+/// returns `"::relega::discord"` for crates depending on the umbrella `relega` crate
+/// without a direct `relega-discord` dependency, and `"::relega_discord"` otherwise.
+pub(crate) fn default_discord_crate_path() -> String {
+    if env::var("CARGO_PKG_NAME").ok().as_deref() == Some("relega-discord") {
+        return String::from("::relega_discord");
+    }
+    if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR")
+        && let Ok(raw) = fs::read_to_string(Path::new(&manifest_dir).join("Cargo.toml"))
+    {
+        let mut has_discord = false;
+        let mut has_relega = false;
+        let mut in_deps = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_deps = trimmed.contains("dependencies]");
+                continue;
+            }
+            if !in_deps || trimmed.starts_with('#') {
+                continue;
+            }
+            let key = trimmed.split(['=', ' ', '.']).next().unwrap_or("");
+            if key == "relega-discord" {
+                has_discord = true;
+            } else if key == "relega" {
+                has_relega = true;
+            }
+        }
+        if has_relega && !has_discord {
+            return String::from("::relega::discord");
+        }
+    }
+    String::from("::relega_discord")
+}
+
+/// Resolve the default `relega-discord-types` module path for the invoking crate.
+pub(crate) fn default_discord_types_path() -> String {
+    let base = default_discord_crate_path();
+    if base == "::relega::discord" {
+        String::from("::relega::discord::types")
+    } else {
+        String::from("::relega_discord_types")
+    }
+}
 
 pub(crate) fn is_valid_discord_ident(name: &str) -> bool {
     if name.is_empty() || name.chars().count() > MAX_COMMAND_NAME_LEN {
@@ -226,7 +275,7 @@ struct ParsedField {
 }
 
 fn parse_slash_container_opts(tokens: &mut Tokens) -> Result<SlashContainerOpts, Error> {
-    let mut crate_path = String::from("::relega_discord");
+    let mut crate_path = default_discord_crate_path();
     let mut default_integration_types = None;
     let mut default_contexts = None;
     for attr in attributes(tokens) {
@@ -775,7 +824,7 @@ pub(crate) fn expand_slash_commands(input: TokenStream) -> Result<TokenStream, E
 )]
 pub(crate) fn expand_slash_choice(input: TokenStream) -> Result<TokenStream, Error> {
     let mut tokens = input.into_iter().peekable();
-    let mut crate_path = String::from("::relega_discord");
+    let mut crate_path = default_discord_crate_path();
     for attr in attributes(&mut tokens) {
         let mut args = attr.stream().into_iter().peekable();
         if !is_ident(args.peek(), "choice") {
@@ -946,7 +995,7 @@ pub(crate) fn expand_slash_choice(input: TokenStream) -> Result<TokenStream, Err
 )]
 pub(crate) fn expand_context_commands(input: TokenStream) -> Result<TokenStream, Error> {
     let mut tokens = input.into_iter().peekable();
-    let mut crate_path = String::from("::relega_discord");
+    let mut crate_path = default_discord_crate_path();
     for attr in attributes(&mut tokens) {
         let mut args = attr.stream().into_iter().peekable();
         if !is_ident(args.peek(), "context") {
@@ -1106,7 +1155,7 @@ pub(crate) fn expand_context_commands(input: TokenStream) -> Result<TokenStream,
             fn parse_context(\
                 kind: u8,\
                 name: &str,\
-                target_id: ::relega_discord_types::Snowflake,\
+                target_id: {crate_path}::types::Snowflake,\
             ) -> ::core::result::Result<Self, {crate_path}::command::CommandParseError> {{\
                 let _ = target_id;\
                 match (kind, name) {{\

@@ -6,10 +6,150 @@ use std::process::Command;
 
 use pretty_assertions::assert_eq;
 use relega_cli::{
-    CheckStatus, CliError, DeployKit, OverwritePolicy, ProjectOptions, StorageBackend,
-    TemplateKind, generate_project, run_doctor, validate_project_name,
+    CheckStatus, CliError, DeployKit, OverwritePolicy, ProjectOptions, STARTER_MATRIX,
+    StarterSupport, StorageBackend, TemplateKind, generate_project, run_doctor, starter_entry,
+    starter_matrix, validate_project_name, validate_project_options,
 };
 use tempfile::tempdir;
+
+#[test]
+fn starter_matrix_covers_all_16_combinations_and_rejects_unsupported_before_writing() {
+    let tmp = tempdir().expect("tempdir");
+    assert_eq!(STARTER_MATRIX.len(), 16);
+    assert_eq!(starter_matrix().len(), 16);
+
+    for template in TemplateKind::ALL {
+        for storage in StorageBackend::ALL {
+            let entry = starter_entry(template, storage);
+            assert_eq!(entry.template, template);
+            assert_eq!(entry.storage, storage);
+            match entry.support {
+                StarterSupport::Supported {
+                    offline_testable,
+                    storage_crate,
+                    expected_behavior,
+                    ..
+                } => {
+                    assert!(!storage_crate.is_empty());
+                    assert!(!expected_behavior.is_empty());
+                    if matches!(storage, StorageBackend::Memory | StorageBackend::Sqlite) {
+                        assert!(
+                            offline_testable,
+                            "{template:?} + {storage:?} must be offline testable"
+                        );
+                    }
+                }
+                StarterSupport::Unsupported { reason } => {
+                    panic!("unexpected unsupported cell {template:?} + {storage:?}: {reason}");
+                }
+            }
+        }
+    }
+
+    // Unsupported combination (`--template discord --slack`) must fail BEFORE creating any files.
+    let bad = ProjectOptions {
+        name: String::from("bad-discord"),
+        template: TemplateKind::Discord,
+        storage: StorageBackend::Sqlite,
+        otel: false,
+        mcp: false,
+        voice: false,
+        slack: true,
+        sandbox: false,
+        deploy: DeployKit::None,
+        relega_version: String::from("0.4"),
+        overwrite: OverwritePolicy::Refuse,
+    };
+    assert!(matches!(
+        validate_project_options(&bad),
+        Err(CliError::UnsupportedCombination {
+            template: TemplateKind::Discord,
+            storage: StorageBackend::Sqlite,
+            ..
+        })
+    ));
+    assert!(matches!(
+        generate_project(tmp.path(), &bad),
+        Err(CliError::UnsupportedCombination { .. })
+    ));
+    assert!(
+        !tmp.path().join("bad-discord").exists(),
+        "unsupported combination must not create target directory"
+    );
+}
+
+#[test]
+fn generates_all_16_matrix_combinations_with_wired_storage() {
+    let tmp = tempdir().expect("tempdir");
+    for template in TemplateKind::ALL {
+        for storage in StorageBackend::ALL {
+            let name = format!("app-{}-{}", template.as_str(), storage.as_str());
+            let opts = ProjectOptions {
+                name: name.clone(),
+                template,
+                storage,
+                otel: false,
+                mcp: false,
+                voice: false,
+                slack: false,
+                sandbox: false,
+                deploy: DeployKit::None,
+                relega_version: String::from("0.4"),
+                overwrite: OverwritePolicy::Refuse,
+            };
+            let created = generate_project(tmp.path(), &opts).expect("generate matrix cell");
+            assert_eq!(created.files_written.len(), 4);
+            let cargo_toml =
+                fs::read_to_string(created.root.join("Cargo.toml")).expect("read Cargo.toml");
+            let main_rs =
+                fs::read_to_string(created.root.join("src/main.rs")).expect("read src/main.rs");
+            match storage {
+                StorageBackend::Memory => {
+                    assert!(cargo_toml.contains("relega-storage"));
+                    assert!(
+                        main_rs.contains("MemoryStore") || main_rs.contains("MemoryDurableHost"),
+                        "{name} did not wire memory storage"
+                    );
+                }
+                StorageBackend::Sqlite => {
+                    assert!(cargo_toml.contains("relega-sqlite"));
+                    assert!(
+                        main_rs.contains("SqliteStore::open")
+                            || main_rs.contains("SqliteDurableHost::open"),
+                        "{name} did not wire sqlite storage"
+                    );
+                }
+                StorageBackend::Postgres => {
+                    assert!(cargo_toml.contains("relega-postgres"));
+                    assert!(
+                        main_rs.contains("PostgresKvStore::connect")
+                            || main_rs.contains("PostgresDurableHost::connect"),
+                        "{name} did not wire postgres storage"
+                    );
+                }
+                StorageBackend::Redis => {
+                    assert!(cargo_toml.contains("relega-redis"));
+                    assert!(
+                        main_rs.contains("RedisKvStore::connect")
+                            || main_rs.contains("RedisDurableHost::connect"),
+                        "{name} did not wire redis storage"
+                    );
+                }
+            }
+            if template == TemplateKind::Discord {
+                assert!(
+                    !cargo_toml.contains("\"telegram\""),
+                    "Discord starter must not enable telegram feature"
+                );
+            }
+            let report = run_doctor(&created.root);
+            assert!(
+                !report.has_failures(),
+                "doctor failed for {name}: {report:?}"
+            );
+        }
+    }
+}
 
 #[test]
 fn validates_project_names_and_blocks_traversal() {
@@ -57,6 +197,21 @@ fn generated_starters_compile() {
                     "relega-storage = {{ path = {:?}",
                     root.join("crates/storage")
                 ),
+            )
+            .replace(
+                &format!("relega-sqlite = {{ {source}"),
+                &format!("relega-sqlite = {{ path = {:?}", root.join("crates/sqlite")),
+            )
+            .replace(
+                &format!("relega-postgres = {{ {source}"),
+                &format!(
+                    "relega-postgres = {{ path = {:?}",
+                    root.join("crates/postgres")
+                ),
+            )
+            .replace(
+                &format!("relega-redis = {{ {source}"),
+                &format!("relega-redis = {{ path = {:?}", root.join("crates/redis")),
             )
             .replace(source, &format!("path = {root:?}"));
         fs::write(manifest, cargo).expect("use local Relega");

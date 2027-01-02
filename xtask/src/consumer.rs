@@ -94,7 +94,204 @@ pub(super) fn run(repo_root: &Path) -> Result<()> {
     for spec in CONSUMERS {
         run_one(repo_root, spec)?;
     }
+    run_cli_starter_matrix(repo_root, &["memory", "sqlite", "postgres", "redis"], &[])?;
     Ok(())
+}
+
+/// Run generated CLI starters for external PostgreSQL and Redis backends against live services.
+pub(super) fn run_cli_starters_for_backends(
+    repo_root: &Path,
+    pg_url: &str,
+    redis_url: &str,
+) -> Result<()> {
+    run_cli_starter_matrix(repo_root, &["postgres"], &[("DATABASE_URL", pg_url)])?;
+    run_cli_starter_matrix(repo_root, &["redis"], &[("REDIS_URL", redis_url)])?;
+    Ok(())
+}
+
+const DISCORD_FORBIDDEN_TELEGRAM_DEPS: &[&str] = &[
+    "relega-telegram-types",
+    "relega-telegram-client",
+    "relega-telegram-http",
+    "relega-telegram-reqwest",
+    "relega-telegram-ureq",
+    "relega-telegram-webapp",
+];
+
+fn run_cli_starter_matrix(
+    repo_root: &Path,
+    storages: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<()> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target_dir = repo_root.join("target/standalone-consumer");
+    let cli_bin = build_relega_cli(&cargo, repo_root)?;
+
+    for template in ["telegram", "discord", "omni", "agent"] {
+        for storage in storages {
+            run_one_cli_starter(
+                &cargo,
+                &cli_bin,
+                repo_root,
+                &target_dir,
+                template,
+                storage,
+                extra_env,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn build_relega_cli(cargo: &OsStr, repo_root: &Path) -> Result<PathBuf> {
+    let cli_status = Command::new(cargo)
+        .args(["build", "--locked", "-p", "relega-cli", "--bin", "relega"])
+        .current_dir(repo_root)
+        .status()
+        .into_diagnostic()
+        .wrap_err("failed to build relega CLI binary")?;
+    if !cli_status.success() {
+        bail!("building relega CLI binary failed ({cli_status})");
+    }
+    let cli_target =
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| repo_root.join("target"), PathBuf::from);
+    let cli_bin = cli_target.join("debug").join(if cfg!(windows) {
+        "relega.exe"
+    } else {
+        "relega"
+    });
+    if !cli_bin.exists() {
+        bail!("relega CLI binary missing at {}", cli_bin.display());
+    }
+    Ok(cli_bin)
+}
+
+fn run_one_cli_starter(
+    cargo: &OsStr,
+    cli_bin: &Path,
+    repo_root: &Path,
+    target_dir: &Path,
+    template: &str,
+    storage: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<()> {
+    let lock_src = repo_root.join("Cargo.lock");
+    let source_needle = r#"git = "https://github.com/bondiano/relega.git""#;
+    let project = format!("starter-{template}-{storage}");
+    let temp = TempDir::create(&format!("relega-cli-{project}"))?;
+    let gen_status = Command::new(cli_bin)
+        .current_dir(temp.path())
+        .args([
+            "new",
+            &project,
+            "--template",
+            template,
+            "--storage",
+            storage,
+        ])
+        .status()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to run `relega new` for `{project}`"))?;
+    if !gen_status.success() {
+        bail!("`relega new` failed for `{project}` ({gen_status})");
+    }
+
+    let project_dir = temp.path().join(&project);
+    let manifest_path = project_dir.join("Cargo.toml");
+    let raw_manifest = fs::read_to_string(&manifest_path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read `{project}` Cargo.toml"))?;
+    if !raw_manifest.contains(source_needle) {
+        bail!(
+            "expected git source `{source_needle}` in generated `{project}` Cargo.toml:\n{raw_manifest}"
+        );
+    }
+
+    // Rewrite ONLY dependency sources to local checkout paths without altering `features`.
+    let rewritten = rewrite_starter_manifest(&raw_manifest, repo_root, source_needle);
+    fs::write(&manifest_path, rewritten)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to rewrite `{project}` Cargo.toml"))?;
+    if lock_src.exists() {
+        fs::copy(&lock_src, project_dir.join("Cargo.lock"))
+            .into_diagnostic()
+            .wrap_err("failed to copy Cargo.lock for offline starter build")?;
+    }
+
+    let start = Instant::now();
+    eprintln!(
+        "+ cargo test --offline (CLI starter `{project}` at {})",
+        project_dir.display()
+    );
+    let mut test_cmd = Command::new(cargo);
+    test_cmd
+        .args(["test", "--offline", "--", "--nocapture"])
+        .current_dir(&project_dir)
+        .env_remove("CARGO_PKG_NAME")
+        .env("CARGO_TARGET_DIR", target_dir);
+    for (k, v) in extra_env {
+        test_cmd.env(k, v);
+    }
+    let output = test_cmd
+        .output()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to invoke cargo test for `{project}`"))?;
+    if !output.status.success() {
+        bail!(
+            "CLI starter `{project}` test failed ({}):\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.contains("running 0 tests") {
+        bail!("CLI starter `{project}` executed 0 tests; expected behavioral test coverage");
+    }
+
+    if template == "discord" {
+        let full_tree = run_cargo_tree(cargo, &project_dir, target_dir, None)?;
+        let resolved_names: BTreeSet<&str> = full_tree
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        for forbidden in DISCORD_FORBIDDEN_TELEGRAM_DEPS {
+            if resolved_names.contains(forbidden) {
+                bail!(
+                    "forbidden Telegram dependency `{forbidden}` leaked into Discord starter `{project}`:\n{full_tree}"
+                );
+            }
+        }
+    }
+
+    println!(
+        "CLI starter `{project}` OK ({:.2}s)",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn toml_path_literal(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn rewrite_starter_manifest(raw: &str, repo_root: &Path, source_needle: &str) -> String {
+    let local_crates = [
+        ("relega-storage", repo_root.join("crates/storage")),
+        ("relega-sqlite", repo_root.join("crates/sqlite")),
+        ("relega-postgres", repo_root.join("crates/postgres")),
+        ("relega-redis", repo_root.join("crates/redis")),
+    ];
+    let mut out = raw.to_owned();
+    for (crate_name, path) in local_crates {
+        let path_str = toml_path_literal(&path);
+        out = out.replace(
+            &format!("{crate_name} = {{ {source_needle}"),
+            &format!(r#"{crate_name} = {{ path = "{path_str}""#),
+        );
+    }
+    let root_str = toml_path_literal(repo_root);
+    out.replace(source_needle, &format!(r#"path = "{root_str}""#))
 }
 
 fn run_one(repo_root: &Path, spec: &ConsumerSpec) -> Result<()> {

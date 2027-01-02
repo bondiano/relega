@@ -20,6 +20,16 @@ pub enum CliError {
     /// Target directory already exists and `--force` was not passed.
     #[error("target directory `{0}` already exists (pass `--force` to overwrite)")]
     TargetExists(String),
+    /// Requested template/storage/flag combination is unsupported; rejected before creating files.
+    #[error("unsupported starter combination ({template:?} + {storage:?}): {reason}")]
+    UnsupportedCombination {
+        /// Selected starter template.
+        template: TemplateKind,
+        /// Selected storage backend.
+        storage: StorageBackend,
+        /// Actionable explanation shown before writing any files.
+        reason: String,
+    },
     /// Underlying filesystem I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
@@ -27,6 +37,7 @@ pub enum CliError {
 
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use templates::{
-    DeployKit, GeneratedProject, OverwritePolicy, ProjectOptions, StorageBackend, TemplateKind,
-    generate_project, validate_project_name,
+    DeployKit, GeneratedProject, OverwritePolicy, ProjectOptions, STARTER_MATRIX,
+    StarterMatrixEntry, StarterSupport, StorageBackend, TemplateKind, generate_project,
+    starter_entry, starter_matrix, validate_project_name, validate_project_options,
 };

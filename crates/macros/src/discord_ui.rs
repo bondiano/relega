@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use proc_macro::{Delimiter, Group, Literal, Span, TokenStream, TokenTree};
 
+use crate::discord_commands::default_discord_types_path;
 use crate::{Error, Tokens, is_ident, parse_string_literal};
 
 const MAX_V2_COMPONENTS: usize = 40;
@@ -44,7 +45,7 @@ fn check_literal_custom_id(ts: &TokenStream, span: Span) -> Result<(), Error> {
     Ok(())
 }
 
-fn parse_button_expr(name: &str, args: &Group) -> Result<String, Error> {
+fn parse_button_expr(name: &str, args: &Group, dt: &str) -> Result<String, Error> {
     let parts = split_comma_args(args);
     if name == "link_button" {
         if parts.len() != 2 {
@@ -52,9 +53,7 @@ fn parse_button_expr(name: &str, args: &Group) -> Result<String, Error> {
         }
         let url = parts[0].to_string();
         let label = parts[1].to_string();
-        return Ok(format!(
-            "::relega_discord_types::components::link_button({url}, {label})"
-        ));
+        return Ok(format!("{dt}::components::link_button({url}, {label})"));
     }
     if parts.len() != 3 {
         return Err((
@@ -78,7 +77,7 @@ fn parse_button_expr(name: &str, args: &Group) -> Result<String, Error> {
     let cid = parts[1].to_string();
     let label = parts[2].to_string();
     Ok(format!(
-        "::relega_discord_types::components::button(::relega_discord_types::models::ButtonStyleTypes::{style}, {cid}, {label})"
+        "{dt}::components::button({dt}::models::ButtonStyleTypes::{style}, {cid}, {label})"
     ))
 }
 
@@ -90,6 +89,7 @@ fn parse_ui_nodes(
     tokens: &mut Tokens,
     inside_container: bool,
     total_count: &mut usize,
+    dt: &str,
 ) -> Result<Vec<String>, Error> {
     let mut nodes = Vec::new();
     while let Some(tok) = tokens.next() {
@@ -104,9 +104,9 @@ fn parse_ui_nodes(
         };
         let kw_str = kw.to_string();
         let wrapper = if inside_container {
-            "::relega_discord_types::components::ContainerChild"
+            format!("{dt}::components::ContainerChild")
         } else {
-            "::relega_discord_types::components::MessageComponent"
+            format!("{dt}::components::MessageComponent")
         };
 
         match kw_str.as_str() {
@@ -140,9 +140,9 @@ fn parse_ui_nodes(
                     return Err((body.span(), "expected `{ ... }` body after `container`"));
                 }
                 let mut inner = body.stream().into_iter().peekable();
-                let children = parse_ui_nodes(&mut inner, true, total_count)?;
+                let children = parse_ui_nodes(&mut inner, true, total_count, dt)?;
                 nodes.push(format!(
-                    "{wrapper}::Container(::relega_discord_types::components::container(::std::vec![{}], {accent}))",
+                    "{wrapper}::Container({dt}::components::container(::std::vec![{}], {accent}))",
                     children.join(", ")
                 ));
             }
@@ -153,7 +153,7 @@ fn parse_ui_nodes(
                 };
                 let expr = args.stream().to_string();
                 nodes.push(format!(
-                    "{wrapper}::TextDisplay(::relega_discord_types::components::text_display({expr}))"
+                    "{wrapper}::TextDisplay({dt}::components::text_display({expr}))"
                 ));
             }
             "separator" => {
@@ -179,7 +179,7 @@ fn parse_ui_nodes(
                     }
                 }
                 nodes.push(format!(
-                    "{wrapper}::Separator(::relega_discord_types::components::separator({divider}, ::relega_discord_types::models::MessageComponentSeparatorSpacingSize::{spacing}))"
+                    "{wrapper}::Separator({dt}::components::separator({divider}, {dt}::models::MessageComponentSeparatorSpacingSize::{spacing}))"
                 ));
             }
             "section" => {
@@ -207,7 +207,7 @@ fn parse_ui_nodes(
                 let Some(TokenTree::Group(acc_args)) = acc_tokens.next() else {
                     return Err((acc_fn.span(), "expected accessory arguments"));
                 };
-                let btn_expr = parse_button_expr(&acc_fn.to_string(), &acc_args)?;
+                let btn_expr = parse_button_expr(&acc_fn.to_string(), &acc_args, dt)?;
                 *total_count += 1;
 
                 let Some(TokenTree::Group(body)) = tokens.next() else {
@@ -234,7 +234,7 @@ fn parse_ui_nodes(
                     };
                     *total_count += 1;
                     texts.push(format!(
-                        "::relega_discord_types::components::text_display({})",
+                        "{dt}::components::text_display({})",
                         targs.stream()
                     ));
                 }
@@ -245,7 +245,7 @@ fn parse_ui_nodes(
                     ));
                 }
                 nodes.push(format!(
-                    "{wrapper}::Section(::relega_discord_types::components::section(::std::vec![{}], ::relega_discord_types::components::SectionAccessory::Button({btn_expr})))",
+                    "{wrapper}::Section({dt}::components::section(::std::vec![{}], {dt}::components::SectionAccessory::Button({btn_expr})))",
                     texts.join(", ")
                 ));
             }
@@ -280,11 +280,9 @@ fn parse_ui_nodes(
                     let Some(TokenTree::Group(bargs)) = inner.next() else {
                         return Err((bkw.span(), "expected button arguments"));
                     };
-                    let expr = parse_button_expr(&bname, &bargs)?;
+                    let expr = parse_button_expr(&bname, &bargs, dt)?;
                     *total_count += 1;
-                    btns.push(format!(
-                        "::relega_discord_types::components::ActionRowChild::Button({expr})"
-                    ));
+                    btns.push(format!("{dt}::components::ActionRowChild::Button({expr})"));
                 }
                 if btns.is_empty() || btns.len() > MAX_ACTION_ROW_BUTTONS {
                     return Err((
@@ -293,7 +291,7 @@ fn parse_ui_nodes(
                     ));
                 }
                 nodes.push(format!(
-                    "{wrapper}::ActionRow(::relega_discord_types::components::action_row(::std::vec![{}]))",
+                    "{wrapper}::ActionRow({dt}::components::action_row(::std::vec![{}]))",
                     btns.join(", ")
                 ));
             }
@@ -311,7 +309,8 @@ fn parse_ui_nodes(
 pub(crate) fn expand_ui(input: TokenStream) -> Result<TokenStream, Error> {
     let mut tokens = input.into_iter().peekable();
     let mut total_count = 0_usize;
-    let nodes = parse_ui_nodes(&mut tokens, false, &mut total_count)?;
+    let dt = default_discord_types_path();
+    let nodes = parse_ui_nodes(&mut tokens, false, &mut total_count, &dt)?;
     if total_count > MAX_V2_COMPONENTS {
         return Err((
             Span::call_site(),
@@ -329,6 +328,7 @@ pub(crate) fn expand_ui(input: TokenStream) -> Result<TokenStream, Error> {
 )]
 pub(crate) fn expand_embed(input: TokenStream) -> Result<TokenStream, Error> {
     let mut tokens = input.into_iter().peekable();
+    let dt = default_discord_types_path();
     let mut title = String::from("::core::option::Option::None");
     let mut description = String::from("::core::option::Option::None");
     let mut color = String::from("::core::option::Option::None");
@@ -367,7 +367,7 @@ pub(crate) fn expand_embed(input: TokenStream) -> Result<TokenStream, Error> {
                 "::core::option::Option::None".to_owned()
             };
             fields.push(format!(
-                "::relega_discord_types::models::RichEmbedField {{\
+                "{dt}::models::RichEmbedField {{\
                     name: ::std::string::String::from({fname}),\
                     value: ::std::string::String::from({fval}),\
                     inline: {inline},\
@@ -438,7 +438,7 @@ pub(crate) fn expand_embed(input: TokenStream) -> Result<TokenStream, Error> {
         )
     };
     let code = format!(
-        "::relega_discord_types::models::RichEmbed {{\
+        "{dt}::models::RichEmbed {{\
             title: {title},\
             description: {description},\
             color: {color},\
@@ -765,6 +765,7 @@ pub(crate) fn expand_discord_dialog(input: TokenStream) -> Result<TokenStream, E
     let mut render_arms = String::new();
     let mut mermaid = String::from("stateDiagram-v2\\n");
     let mut seen_wires = BTreeSet::new();
+    let dt = default_discord_types_path();
 
     for (idx, s) in steps.iter().enumerate() {
         let sident = &s.ident;
@@ -804,9 +805,9 @@ pub(crate) fn expand_discord_dialog(input: TokenStream) -> Result<TokenStream, E
             let _ = write!(dec_arms, "{wlit} => Self::{av},");
             let _ = write!(
                 btns_code,
-                "::relega_discord_types::components::ActionRowChild::Button(\
-                    ::relega_discord_types::components::button(\
-                        ::relega_discord_types::models::ButtonStyleTypes::Primary,\
+                "{dt}::components::ActionRowChild::Button(\
+                    {dt}::components::button(\
+                        {dt}::models::ButtonStyleTypes::Primary,\
                         {action_enum}::{av}.encode_fenced(rev),\
                         {llit},\
                     )\
@@ -818,19 +819,19 @@ pub(crate) fn expand_discord_dialog(input: TokenStream) -> Result<TokenStream, E
             String::new()
         } else {
             format!(
-                "::relega_discord_types::components::ContainerChild::ActionRow(\
-                    ::relega_discord_types::components::action_row(::std::vec![{btns_code}])\
+                "{dt}::components::ContainerChild::ActionRow(\
+                    {dt}::components::action_row(::std::vec![{btns_code}])\
                 ),"
             )
         };
         let _ = write!(
             render_arms,
             "{step_enum}::{sident} => ::std::vec![\
-                ::relega_discord_types::components::MessageComponent::Container(\
-                    ::relega_discord_types::components::container(\
+                {dt}::components::MessageComponent::Container(\
+                    {dt}::components::container(\
                         ::std::vec![\
-                            ::relega_discord_types::components::ContainerChild::TextDisplay(\
-                                ::relega_discord_types::components::text_display(\
+                            {dt}::components::ContainerChild::TextDisplay(\
+                                {dt}::components::text_display(\
                                     ::std::format!(\"### {{}}\\n{{body}}\", {title_lit})\
                                 )\
                             ),\
@@ -867,7 +868,7 @@ pub(crate) fn expand_discord_dialog(input: TokenStream) -> Result<TokenStream, E
         impl {name} {{\
             {vis}const ID: &'static str = {did_lit};\
             {vis}const EPHEMERAL: bool = {ephemeral};\
-            {vis}fn render_components(step: {step_enum}, body: &str, rev: u64) -> ::std::vec::Vec<::relega_discord_types::components::MessageComponent> {{\
+            {vis}fn render_components(step: {step_enum}, body: &str, rev: u64) -> ::std::vec::Vec<{dt}::components::MessageComponent> {{\
                 let _ = rev;\
                 match step {{ {render_arms} }}\
             }}\

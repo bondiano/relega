@@ -19,18 +19,182 @@ pub enum TemplateKind {
     Agent,
 }
 
+impl TemplateKind {
+    /// All four starter templates in canonical matrix order.
+    pub const ALL: [Self; 4] = [Self::Telegram, Self::Discord, Self::Omni, Self::Agent];
+
+    /// CLI flag value (`telegram`, `discord`, `omni`, `agent`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Telegram => "telegram",
+            Self::Discord => "discord",
+            Self::Omni => "omni",
+            Self::Agent => "agent",
+        }
+    }
+}
+
 /// Optional durable storage backend wired into generated `Cargo.toml` and `src/main.rs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StorageBackend {
-    /// In-memory storage (`relega-storage::MemoryDurableHost`).
+    /// In-memory storage (`relega-storage::MemoryStore` / `MemoryDurableHost`).
     #[default]
     Memory,
-    /// Single-host WAL SQLite (`relega-sqlite::SqliteDurableHost` + `SqliteMemoryStore`).
+    /// Single-host WAL SQLite (`relega-sqlite::SqliteStore` / `SqliteDurableHost`).
     Sqlite,
-    /// Multi-worker PostgreSQL (`relega-postgres::PostgresDurableHost` + `PostgresMemoryStore`).
+    /// Multi-worker PostgreSQL (`relega-postgres::PostgresKvStore` / `PostgresDurableHost`).
     Postgres,
-    /// Multi-worker Redis / Valkey (`relega-redis::RedisDurableHost`).
+    /// Multi-worker Redis / Valkey (`relega-redis::RedisKvStore` / `RedisDurableHost`).
     Redis,
+}
+
+impl StorageBackend {
+    /// All four storage backends in canonical matrix order.
+    pub const ALL: [Self; 4] = [Self::Memory, Self::Sqlite, Self::Postgres, Self::Redis];
+
+    /// CLI flag value (`memory`, `sqlite`, `postgres`, `redis`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+            Self::Redis => "redis",
+        }
+    }
+}
+
+/// Support level and expected verification outcome for one `(TemplateKind, StorageBackend)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StarterSupport {
+    /// Combination is supported and wired end-to-end into `Cargo.toml` and `src/main.rs`.
+    Supported {
+        /// Whether restart-persistence tests run offline without external servers.
+        offline_testable: bool,
+        /// Environment variables required to connect to external storage services at runtime.
+        requires_env: &'static [&'static str],
+        /// Storage crate wired into `Cargo.toml`.
+        storage_crate: &'static str,
+        /// Expected restart behavior verified by the generated test suite.
+        expected_behavior: &'static str,
+    },
+    /// Combination is explicitly rejected before creating any files.
+    Unsupported {
+        /// Human-readable reason shown to the user before creating any files.
+        reason: &'static str,
+    },
+}
+
+/// One cell of the 4x4 `(template, storage)` starter support matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StarterMatrixEntry {
+    /// Starter template.
+    pub template: TemplateKind,
+    /// Selected storage backend.
+    pub storage: StorageBackend,
+    /// Support status and expected test/runtime contract.
+    pub support: StarterSupport,
+}
+
+const fn matrix_entry(template: TemplateKind, storage: StorageBackend) -> StarterMatrixEntry {
+    let support = match storage {
+        StorageBackend::Memory => StarterSupport::Supported {
+            offline_testable: true,
+            requires_env: &[],
+            storage_crate: "relega-storage",
+            expected_behavior: "in-memory state resets on process restart (counter returns 1 after restart)",
+        },
+        StorageBackend::Sqlite => StarterSupport::Supported {
+            offline_testable: true,
+            requires_env: &[],
+            storage_crate: "relega-sqlite",
+            expected_behavior: "SQLite WAL file persists state across process restart (counter returns 3 after two pre-restart events)",
+        },
+        StorageBackend::Postgres => StarterSupport::Supported {
+            offline_testable: false,
+            requires_env: &["DATABASE_URL"],
+            storage_crate: "relega-postgres",
+            expected_behavior: "PostgreSQL persists state across process restart when DATABASE_URL is reachable",
+        },
+        StorageBackend::Redis => StarterSupport::Supported {
+            offline_testable: false,
+            requires_env: &["REDIS_URL"],
+            storage_crate: "relega-redis",
+            expected_behavior: "Redis/Valkey persists state across process restart when REDIS_URL is reachable",
+        },
+    };
+    StarterMatrixEntry {
+        template,
+        storage,
+        support,
+    }
+}
+
+/// Complete 16-entry `(4 templates x 4 storage backends)` starter support matrix.
+pub const STARTER_MATRIX: [StarterMatrixEntry; 16] = [
+    matrix_entry(TemplateKind::Telegram, StorageBackend::Memory),
+    matrix_entry(TemplateKind::Telegram, StorageBackend::Sqlite),
+    matrix_entry(TemplateKind::Telegram, StorageBackend::Postgres),
+    matrix_entry(TemplateKind::Telegram, StorageBackend::Redis),
+    matrix_entry(TemplateKind::Discord, StorageBackend::Memory),
+    matrix_entry(TemplateKind::Discord, StorageBackend::Sqlite),
+    matrix_entry(TemplateKind::Discord, StorageBackend::Postgres),
+    matrix_entry(TemplateKind::Discord, StorageBackend::Redis),
+    matrix_entry(TemplateKind::Omni, StorageBackend::Memory),
+    matrix_entry(TemplateKind::Omni, StorageBackend::Sqlite),
+    matrix_entry(TemplateKind::Omni, StorageBackend::Postgres),
+    matrix_entry(TemplateKind::Omni, StorageBackend::Redis),
+    matrix_entry(TemplateKind::Agent, StorageBackend::Memory),
+    matrix_entry(TemplateKind::Agent, StorageBackend::Sqlite),
+    matrix_entry(TemplateKind::Agent, StorageBackend::Postgres),
+    matrix_entry(TemplateKind::Agent, StorageBackend::Redis),
+];
+
+/// Return the full 16-cell `(template, storage)` support matrix.
+#[must_use]
+pub const fn starter_matrix() -> &'static [StarterMatrixEntry] {
+    &STARTER_MATRIX
+}
+
+/// Look up the matrix entry for `(template, storage)`.
+#[must_use]
+pub const fn starter_entry(template: TemplateKind, storage: StorageBackend) -> StarterMatrixEntry {
+    matrix_entry(template, storage)
+}
+
+/// Validate project options before creating any directories or files.
+///
+/// Rejects unsupported template/storage combinations, empty Relega version strings, and
+/// addon flags that would violate template isolation (for example adding `--slack` to a
+/// Telegram-free Discord starter) before touching the filesystem.
+pub fn validate_project_options(opts: &ProjectOptions) -> Result<StarterMatrixEntry, CliError> {
+    validate_project_name(&opts.name)?;
+    if opts.relega_version.trim().is_empty() {
+        return Err(CliError::UnsupportedCombination {
+            template: opts.template,
+            storage: opts.storage,
+            reason: String::from("relega_version must be non-empty"),
+        });
+    }
+    let entry = starter_entry(opts.template, opts.storage);
+    if let StarterSupport::Unsupported { reason } = entry.support {
+        return Err(CliError::UnsupportedCombination {
+            template: opts.template,
+            storage: opts.storage,
+            reason: reason.to_owned(),
+        });
+    }
+    if opts.template == TemplateKind::Discord && opts.slack {
+        return Err(CliError::UnsupportedCombination {
+            template: opts.template,
+            storage: opts.storage,
+            reason: String::from(
+                "`--slack` requires the multi-channel `omni` or `agent` template; use `--template omni --slack` to keep the `discord` template isolated",
+            ),
+        });
+    }
+    Ok(entry)
 }
 
 /// Controls behavior when the target output directory already exists.
@@ -133,7 +297,7 @@ pub fn generate_project(
     parent_dir: &Path,
     opts: &ProjectOptions,
 ) -> Result<GeneratedProject, CliError> {
-    validate_project_name(&opts.name)?;
+    let _entry = validate_project_options(opts)?;
     let root = parent_dir.join(&opts.name);
     if root.exists() && opts.overwrite == OverwritePolicy::Refuse {
         return Err(CliError::TargetExists(root.display().to_string()));
@@ -246,9 +410,7 @@ fn render_cargo_toml(opts: &ProjectOptions) -> String {
         out,
         "relega = {{ {source}, default-features = false, features = [{feat_list}] }}"
     );
-    if opts.template == TemplateKind::Agent || opts.storage != StorageBackend::Memory {
-        let _ = writeln!(out, "relega-storage = {{ {source} }}");
-    }
+    let _ = writeln!(out, "relega-storage = {{ {source} }}");
     let backend = match opts.storage {
         StorageBackend::Memory => None,
         StorageBackend::Sqlite => Some("relega-sqlite"),
@@ -272,38 +434,153 @@ fn render_cargo_toml(opts: &ProjectOptions) -> String {
     out
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "renders four self-contained starter main.rs templates"
-)]
 fn render_main_rs(opts: &ProjectOptions) -> String {
     let otel_init = if opts.otel {
         "    // To enable OTLP, compose `relega::otel::init_otel_layer` with the fmt layer before initializing the subscriber.\n"
     } else {
         ""
     };
-    let storage_note = match opts.storage {
-        StorageBackend::Memory => {
-            "// Storage: in-memory (swap to SQLite, PostgreSQL, or Redis with `--storage`)."
-        }
-        StorageBackend::Sqlite => {
-            "// Storage: SQLite WAL (`relega_sqlite::SqliteDurableHost::open(\"state.db\")?`)."
-        }
+    match opts.template {
+        TemplateKind::Telegram => render_telegram_main(opts, otel_init),
+        TemplateKind::Discord => render_discord_main(opts, otel_init),
+        TemplateKind::Omni => render_omni_main(opts, otel_init),
+        TemplateKind::Agent => render_agent_main(opts, otel_init),
+    }
+}
+
+fn kv_open_snippet(storage: StorageBackend, default_db: &str) -> &'static str {
+    match storage {
+        StorageBackend::Memory => "let store = relega_storage::MemoryStore::default();",
+        StorageBackend::Sqlite => match default_db {
+            "discord.db" => {
+                "let db_path = env::var(\"RELEGA_DB_PATH\").unwrap_or_else(|_| String::from(\"discord.db\"));\n    let store = relega_sqlite::SqliteStore::open(db_path)?;"
+            }
+            "omni.db" => {
+                "let db_path = env::var(\"RELEGA_DB_PATH\").unwrap_or_else(|_| String::from(\"omni.db\"));\n    let store = relega_sqlite::SqliteStore::open(db_path)?;"
+            }
+            _ => {
+                "let db_path = env::var(\"RELEGA_DB_PATH\").unwrap_or_else(|_| String::from(\"bot.db\"));\n    let store = relega_sqlite::SqliteStore::open(db_path)?;"
+            }
+        },
         StorageBackend::Postgres => {
-            "// Storage: PostgreSQL (`relega_postgres::PostgresDurableHost::connect(&std::env::var(\"DATABASE_URL\")?).await?`)."
+            "let url = env::var(\"DATABASE_URL\")?;\n    let store = relega_postgres::PostgresKvStore::connect(url).await?;"
         }
         StorageBackend::Redis => {
-            "// Storage: Redis / Valkey (`relega_redis::RedisDurableHost::connect(&std::env::var(\"REDIS_URL\")?).await?`)."
+            "let url = env::var(\"REDIS_URL\")?;\n    let store = relega_redis::RedisKvStore::connect(url).await?;"
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained Telegram starter template with storage wiring and restart tests"
+)]
+fn render_telegram_main(opts: &ProjectOptions, otel_init: &str) -> String {
+    let open_store = kv_open_snippet(opts.storage, "bot.db");
+    let env_import = if opts.storage == StorageBackend::Memory {
+        ""
+    } else {
+        "use std::env;\n"
     };
+    let test_body = match opts.storage {
+        StorageBackend::Memory => r#"        let calls = Arc::new(Mutex::new(Vec::new()));
+        let store = relega_storage::MemoryStore::default();
+        run_ping(store.clone(), Arc::clone(&calls), 1).await;
+        run_ping(store, Arc::clone(&calls), 2).await;
 
-    match opts.template {
-        TemplateKind::Telegram => format!(
-            r#"//! Starter Telegram Bot API 10.5 bot generated by `relega new`.
+        // Restart with a fresh in-memory store: counter resets to 1.
+        let restarted = relega_storage::MemoryStore::default();
+        run_ping(restarted, Arc::clone(&calls), 3).await;
 
+        let sent = calls.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0].contains("Pong #1!"), "reply 1: {}", sent[0]);
+        assert!(sent[1].contains("Pong #2!"), "reply 2: {}", sent[1]);
+        assert!(sent[2].contains("Pong #1!"), "reply after restart: {}", sent[2]);"#
+            .to_owned(),
+        StorageBackend::Sqlite => r#"        let db_path = unique_temp_db("tg");
+        let _guard = RemoveDbOnDrop(db_path.clone());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+
+        {
+            let store = relega_sqlite::SqliteStore::open(&db_path).expect("open sqlite");
+            run_ping(store.clone(), Arc::clone(&calls), 1).await;
+            run_ping(store, Arc::clone(&calls), 2).await;
+        }
+        assert!(db_path.exists(), "SQLite file must be created on disk");
+
+        // Reopen SQLite after simulated restart: third ping must report 3.
+        let restarted = relega_sqlite::SqliteStore::open(&db_path).expect("reopen sqlite");
+        run_ping(restarted, Arc::clone(&calls), 3).await;
+
+        let sent = calls.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0].contains("Pong #1!"), "reply 1: {}", sent[0]);
+        assert!(sent[1].contains("Pong #2!"), "reply 2: {}", sent[1]);
+        assert!(sent[2].contains("Pong #3!"), "reply after restart: {}", sent[2]);"#
+            .to_owned(),
+        StorageBackend::Postgres => r#"        let calls = Arc::new(Mutex::new(Vec::new()));
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            let store = relega_postgres::PostgresKvStore::connect(url.clone())
+                .await
+                .expect("connect postgres");
+            let _ = store.delete("tg:pings:42").await;
+            run_ping(store.clone(), Arc::clone(&calls), 1).await;
+            run_ping(store, Arc::clone(&calls), 2).await;
+
+            let restarted = relega_postgres::PostgresKvStore::connect(url)
+                .await
+                .expect("reconnect postgres");
+            run_ping(restarted.clone(), Arc::clone(&calls), 3).await;
+            let _ = restarted.delete("tg:pings:42").await;
+
+            let sent = calls.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 3);
+            assert!(sent[2].contains("Pong #3!"), "reply after restart: {}", sent[2]);
+        } else {
+            let store = relega_storage::MemoryStore::default();
+            run_ping(store, Arc::clone(&calls), 1).await;
+            let sent = calls.lock().expect("lock").clone();
+            assert!(sent[0].contains("Pong #1!"), "reply 1: {}", sent[0]);
+        }"#
+        .to_owned(),
+        StorageBackend::Redis => r#"        let calls = Arc::new(Mutex::new(Vec::new()));
+        if let Ok(url) = std::env::var("REDIS_URL") {
+            let store = relega_redis::RedisKvStore::connect(url.clone())
+                .await
+                .expect("connect redis");
+            let _ = store.delete("tg:pings:42").await;
+            run_ping(store.clone(), Arc::clone(&calls), 1).await;
+            run_ping(store, Arc::clone(&calls), 2).await;
+
+            let restarted = relega_redis::RedisKvStore::connect(url)
+                .await
+                .expect("reconnect redis");
+            run_ping(restarted.clone(), Arc::clone(&calls), 3).await;
+            let _ = restarted.delete("tg:pings:42").await;
+
+            let sent = calls.lock().expect("lock").clone();
+            assert_eq!(sent.len(), 3);
+            assert!(sent[2].contains("Pong #3!"), "reply after restart: {}", sent[2]);
+        } else {
+            let store = relega_storage::MemoryStore::default();
+            run_ping(store, Arc::clone(&calls), 1).await;
+            let sent = calls.lock().expect("lock").clone();
+            assert!(sent[0].contains("Pong #1!"), "reply 1: {}", sent[0]);
+        }"#
+        .to_owned(),
+    };
+    let sqlite_helpers = if opts.storage == StorageBackend::Sqlite {
+        SQLITE_TEST_HELPERS
+    } else {
+        ""
+    };
+    format!(
+        r##"//! Starter Telegram Bot API 10.5 bot generated by `relega new`.
+
+{env_import}use relega::telegram::client::Transport;
 use relega::telegram::prelude::*;
-
-{storage_note}
+use relega_storage::KeyValueStore;
 
 #[derive(Clone, Debug, Default)]
 struct Session {{
@@ -314,47 +591,241 @@ struct Session {{
 enum Command {{
     #[command(description = "Show welcome message")]
     Start,
-    #[command(description = "Check bot latency and session counter")]
+    #[command(description = "Increment and return per-chat counter")]
     Ping,
 }}
 
-async fn handle_command(cmd: Command, State(mut state): State<Session>, ctx: Ctx) -> BotResult<Session> {{
-    match cmd {{
-        Command::Start => {{
-            ctx.answer("Welcome! Send /ping to test per-chat actor state.").await?;
-            Ok(Change::Handled)
-        }}
-        Command::Ping => {{
-            state.pings += 1;
-            ctx.answer(format!("Pong #{{}}!", state.pings)).await?;
-            Ok(Change::Set(state))
-        }}
+fn chat_storage_key(chat_id: Option<&ChatId>) -> String {{
+    match chat_id {{
+        Some(ChatId::Id(id)) => format!("tg:pings:{{id}}"),
+        Some(ChatId::Username(name)) => format!("tg:pings:{{name}}"),
+        None => String::from("tg:pings:0"),
     }}
+}}
+
+async fn next_counter<S: KeyValueStore>(store: &S, key: &str) -> Result<u64, BotError> {{
+    let current = match store.get(key).await? {{
+        Some(bytes) => String::from_utf8(bytes)?.parse::<u64>()?,
+        None => 0,
+    }};
+    let next = current.saturating_add(1);
+    let _ = store.set(key, next.to_string().as_bytes(), None).await?;
+    Ok(next)
+}}
+
+fn build_router<T, S>(store: S) -> impl Plugin<Session, BotError, Client<T>, Update> + 'static
+where
+    T: Transport + Clone + Send + Sync + 'static,
+    S: KeyValueStore + Clone + Send + Sync + 'static,
+{{
+    Router::new().on(
+        bot_commands::<Command>(),
+        move |cmd: Command, State(mut state): State<Session>, ctx: Ctx<Client<T>>| {{
+            let store = store.clone();
+            async move {{
+                match cmd {{
+                    Command::Start => {{
+                        ctx.answer("Welcome! Send /ping to test persistent counter state.")
+                            .await?;
+                        Ok(Change::Handled)
+                    }}
+                    Command::Ping => {{
+                        let key = chat_storage_key(ctx.chat_id());
+                        let next = next_counter(&store, &key).await?;
+                        state.pings = next;
+                        ctx.answer(format!("Pong #{{next}}!")).await?;
+                        Ok(Change::Set(state))
+                    }}
+                }}
+            }}
+        }},
+    )
 }}
 
 #[tokio::main]
 async fn main() -> Result<(), BotError> {{
     tracing_subscriber::fmt::init();
-{otel_init}    let router = Router::new()
-        .on(bot_commands::<Command>(), handle_command);
+{otel_init}    {open_store}
+    let router = build_router(store);
 
-    relega::telegram::polling_from_env_with_session(router, Session::default)?.run().await
+    relega::telegram::polling_from_env_with_session(router, Session::default)?
+        .run()
+        .await
 }}
-"#
-        ),
-        TemplateKind::Discord => format!(
-            r#"//! Starter native Discord API v10 bot generated by `relega new`.
+
+#[cfg(test)]
+mod tests {{
+    use std::io;
+    use std::sync::{{Arc, Mutex}};
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockTransport(Arc<Mutex<Vec<String>>>);
+
+    impl Transport for MockTransport {{
+        type Error = io::Error;
+
+        async fn post_json(&self, _method: &'static str, body: Vec<u8>) -> Result<Vec<u8>, io::Error> {{
+            self.0
+                .lock()
+                .expect("lock")
+                .push(String::from_utf8_lossy(&body).into_owned());
+            Ok(
+                br#"{{"ok":true,"result":{{"message_id":1,"date":0,"chat":{{"id":42,"type":"private"}}}}}}"#
+                    .to_vec(),
+            )
+        }}
+    }}
+
+    fn ping_update(update_id: i64) -> Update {{
+        serde_json::from_value(json!({{
+            "update_id": update_id,
+            "message": {{
+                "message_id": update_id,
+                "date": 1_700_000_000_i64,
+                "chat": {{ "id": 42_i64, "type": "private" }},
+                "from": {{ "id": 7_i64, "is_bot": false, "first_name": "Tester" }},
+                "text": "/ping",
+                "entities": [{{ "type": "bot_command", "offset": 0, "length": 5 }}]
+            }}
+        }}))
+        .expect("valid update")
+    }}
+
+    async fn run_ping<S>(store: S, calls: Arc<Mutex<Vec<String>>>, update_id: i64)
+    where
+        S: KeyValueStore + Clone + Send + Sync + 'static,
+    {{
+        let client = Client::new(MockTransport(calls));
+        let bot = Bot::new(client).plugin(build_router(store));
+        let update = ping_update(update_id);
+        let outcome = Program::dispatch(&bot, &Session::default(), &update)
+            .await
+            .expect("dispatch /ping");
+        assert!(matches!(outcome, Change::Set(_)));
+    }}
+{sqlite_helpers}
+    #[tokio::test]
+    async fn starter_ping_counter_and_restart_behavior() {{
+{test_body}
+    }}
+}}
+"##
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained Discord starter template with storage wiring, Gateway loop, and restart tests"
+)]
+fn render_discord_main(opts: &ProjectOptions, otel_init: &str) -> String {
+    let open_store = kv_open_snippet(opts.storage, "discord.db");
+    let test_body = match opts.storage {
+        StorageBackend::Memory => r#"        let sent = Arc::new(Mutex::new(Vec::new()));
+        let store = relega_storage::MemoryStore::default();
+        dispatch_ping(store.clone(), Arc::clone(&sent), 1).await;
+        dispatch_ping(store, Arc::clone(&sent), 2).await;
+
+        let restarted = relega_storage::MemoryStore::default();
+        dispatch_ping(restarted, Arc::clone(&sent), 3).await;
+
+        let replies = sent.lock().expect("lock").clone();
+        assert_eq!(replies.len(), 3);
+        assert!(replies[0].contains("Pong #1!"), "reply 1: {}", replies[0]);
+        assert!(replies[1].contains("Pong #2!"), "reply 2: {}", replies[1]);
+        assert!(replies[2].contains("Pong #1!"), "reply after restart: {}", replies[2]);"#
+            .to_owned(),
+        StorageBackend::Sqlite => r#"        let db_path = unique_temp_db("discord");
+        let _guard = RemoveDbOnDrop(db_path.clone());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+
+        {
+            let store = relega_sqlite::SqliteStore::open(&db_path).expect("open sqlite");
+            dispatch_ping(store.clone(), Arc::clone(&sent), 1).await;
+            dispatch_ping(store, Arc::clone(&sent), 2).await;
+        }
+        assert!(db_path.exists(), "SQLite file must be created on disk");
+
+        let restarted = relega_sqlite::SqliteStore::open(&db_path).expect("reopen sqlite");
+        dispatch_ping(restarted, Arc::clone(&sent), 3).await;
+
+        let replies = sent.lock().expect("lock").clone();
+        assert_eq!(replies.len(), 3);
+        assert!(replies[0].contains("Pong #1!"), "reply 1: {}", replies[0]);
+        assert!(replies[1].contains("Pong #2!"), "reply 2: {}", replies[1]);
+        assert!(replies[2].contains("Pong #3!"), "reply after restart: {}", replies[2]);"#
+            .to_owned(),
+        StorageBackend::Postgres => r#"        let sent = Arc::new(Mutex::new(Vec::new()));
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            let store = relega_postgres::PostgresKvStore::connect(url.clone())
+                .await
+                .expect("connect postgres");
+            let _ = store.delete("discord:pings:1001").await;
+            dispatch_ping(store.clone(), Arc::clone(&sent), 1).await;
+            dispatch_ping(store, Arc::clone(&sent), 2).await;
+
+            let restarted = relega_postgres::PostgresKvStore::connect(url)
+                .await
+                .expect("reconnect postgres");
+            dispatch_ping(restarted.clone(), Arc::clone(&sent), 3).await;
+            let _ = restarted.delete("discord:pings:1001").await;
+
+            let replies = sent.lock().expect("lock").clone();
+            assert_eq!(replies.len(), 3);
+            assert!(replies[2].contains("Pong #3!"), "reply after restart: {}", replies[2]);
+        } else {
+            let store = relega_storage::MemoryStore::default();
+            dispatch_ping(store, Arc::clone(&sent), 1).await;
+            let replies = sent.lock().expect("lock").clone();
+            assert!(replies[0].contains("Pong #1!"), "reply 1: {}", replies[0]);
+        }"#
+        .to_owned(),
+        StorageBackend::Redis => r#"        let sent = Arc::new(Mutex::new(Vec::new()));
+        if let Ok(url) = std::env::var("REDIS_URL") {
+            let store = relega_redis::RedisKvStore::connect(url.clone())
+                .await
+                .expect("connect redis");
+            let _ = store.delete("discord:pings:1001").await;
+            dispatch_ping(store.clone(), Arc::clone(&sent), 1).await;
+            dispatch_ping(store, Arc::clone(&sent), 2).await;
+
+            let restarted = relega_redis::RedisKvStore::connect(url)
+                .await
+                .expect("reconnect redis");
+            dispatch_ping(restarted.clone(), Arc::clone(&sent), 3).await;
+            let _ = restarted.delete("discord:pings:1001").await;
+
+            let replies = sent.lock().expect("lock").clone();
+            assert_eq!(replies.len(), 3);
+            assert!(replies[2].contains("Pong #3!"), "reply after restart: {}", replies[2]);
+        } else {
+            let store = relega_storage::MemoryStore::default();
+            dispatch_ping(store, Arc::clone(&sent), 1).await;
+            let replies = sent.lock().expect("lock").clone();
+            assert!(replies[0].contains("Pong #1!"), "reply 1: {}", replies[0]);
+        }"#
+        .to_owned(),
+    };
+    let sqlite_helpers = if opts.storage == StorageBackend::Sqlite {
+        SQLITE_TEST_HELPERS
+    } else {
+        ""
+    };
+    format!(
+        r#"//! Starter native Discord API v10 bot generated by `relega new`.
 
 use std::env;
 use std::error::Error;
 use std::sync::Arc;
 
 use relega::discord::prelude::*;
-
-{storage_note}
+use relega_storage::KeyValueStore;
+use tokio::signal;
 
 #[derive(Debug, SlashCommands)]
-#[command(crate = relega::discord)]
 enum BotCmd {{
     #[command(description = "Ping the bot via /ping or !ping")]
     Ping,
@@ -365,40 +836,293 @@ enum BotCmd {{
     }},
 }}
 
+async fn next_ping<S: KeyValueStore>(store: &S, key: &str) -> Result<u64, String> {{
+    let current = match store.get(key).await.map_err(|err| err.to_string())? {{
+        Some(bytes) => String::from_utf8(bytes)
+            .map_err(|err| err.to_string())?
+            .parse::<u64>()
+            .map_err(|err| err.to_string())?,
+        None => 0,
+    }};
+    let next = current.saturating_add(1);
+    let _ = store
+        .set(key, next.to_string().as_bytes(), None)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(next)
+}}
+
+fn build_router<T, S>(store: S) -> Arc<DiscordRouter<T>>
+where
+    T: Transport + 'static,
+    S: KeyValueStore + Clone + Send + Sync + 'static,
+{{
+    Arc::new(
+        DiscordRouter::new()
+            .hybrid("!", move |ctx: Arc<HybridCtx<T>>, cmd: BotCmd| {{
+                let store = store.clone();
+                async move {{
+                    match cmd {{
+                        BotCmd::Ping => {{
+                            let channel = ctx.channel_id().map_or(0, |id| id.get());
+                            let key = format!("discord:pings:{{channel}}");
+                            match next_ping(&store, &key).await {{
+                                Ok(next) => ctx.reply(format!("Pong #{{next}}!")).await?,
+                                Err(err) => ctx.reply(format!("Storage error: {{err}}")).await?,
+                            }}
+                        }}
+                        BotCmd::Echo {{ text }} => ctx.reply(text).await?,
+                    }}
+                    Ok(())
+                }}
+            }})
+            .allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT),
+    )
+}}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {{
     tracing_subscriber::fmt::init();
 {otel_init}    let token = env::var("DISCORD_TOKEN")?;
-    let client = Arc::new(discord(&token)?);
+    let client = Arc::new(discord(token.clone())?);
     let cache = Arc::new(InMemoryCache::with_defaults());
+    {open_store}
 
-    let router: Arc<DiscordRouter<ReqwestTransport>> = Arc::new(
-        DiscordRouter::new()
-            .hybrid("!", |ctx: Arc<HybridCtx<_>>, cmd: BotCmd| async move {{
-                match cmd {{
-                    BotCmd::Ping => ctx.reply("Pong!").await?,
-                    BotCmd::Echo {{ text }} => ctx.reply(text).await?,
-                }}
-                Ok(())
-            }})
-            .allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT),
-    );
+    let router: Arc<DiscordRouter<ReqwestTransport>> = build_router(store);
     let intents = router.validated_intents()?;
-    tracing::info!(?intents, commands = router.command_specs().len(), "Discord router ready");
-    let _ = (client, cache);
+    tracing::info!(
+        ?intents,
+        commands = router.command_specs().len(),
+        "Discord router ready"
+    );
+
+    let plan = ShardPlan {{
+        url: relega::discord::gateway::DEFAULT_GATEWAY_URL.to_owned(),
+        total_shards: 1,
+        max_concurrency: 1,
+    }};
+    let mut group = ShardGroup::spawn(&ShardGroupConfig::new(
+        ShardConfig::new(token, intents),
+        plan,
+    ));
+
+    let ctrl_c = signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    loop {{
+        tokio::select! {{
+            _ = &mut ctrl_c => break,
+            item = group.events.recv() => {{
+                let Some((_shard, event)) = item else {{
+                    break;
+                }};
+                if let GatewayEvent::Dispatch {{ kind, data, .. }} = event
+                    && let Err(err) = router
+                        .dispatch_gateway_dispatch(
+                            Arc::clone(&client),
+                            Arc::clone(&cache),
+                            &kind,
+                            data,
+                        )
+                        .await
+                {{
+                    tracing::warn!(error = %err, "Discord dispatch failed");
+                }}
+            }}
+        }}
+    }}
+    let _ = group.shutdown().await;
     Ok(())
 }}
-"#
-        ),
-        TemplateKind::Omni => format!(
-            r#"//! Starter Omni-Channel shared actor generated by `relega new`.
 
+#[cfg(test)]
+mod tests {{
+    use std::io;
+    use std::sync::{{Arc, Mutex}};
+
+    use relega::discord::client::{{PreparedRequest, RawResponse, RequestBody, Transport}};
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockTransport(Arc<Mutex<Vec<String>>>);
+
+    impl Transport for MockTransport {{
+        type Error = io::Error;
+
+        async fn send(&self, request: PreparedRequest) -> Result<RawResponse, io::Error> {{
+            if let RequestBody::Json(bytes) = request.body {{
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push(String::from_utf8_lossy(&bytes).into_owned());
+            }}
+            Ok(RawResponse {{
+                status: 204,
+                body: Vec::new(),
+            }})
+        }}
+    }}
+
+    fn ping_interaction(id: u64) -> InteractionEnvelope {{
+        let payload = json!({{
+            "id": id.to_string(),
+            "application_id": "999999",
+            "type": 2,
+            "token": format!("tok-{{id}}"),
+            "channel_id": "1001",
+            "user": {{ "id": "42", "username": "tester" }},
+            "data": {{ "id": "10", "name": "ping", "type": 1 }}
+        }});
+        InteractionEnvelope::from_json(&payload).expect("valid slash interaction")
+    }}
+
+    async fn dispatch_ping<S>(store: S, sent: Arc<Mutex<Vec<String>>>, id: u64)
+    where
+        S: KeyValueStore + Clone + Send + Sync + 'static,
+    {{
+        let router = build_router(store);
+        let client = Arc::new(Client::new(MockTransport(sent)));
+        let cache = Arc::new(InMemoryCache::with_defaults());
+        let outcome = router
+            .dispatch_interaction(client, cache, ping_interaction(id))
+            .await
+            .expect("dispatch /ping");
+        assert_eq!(outcome, RouteOutcome::Handled);
+    }}
+{sqlite_helpers}
+    #[tokio::test]
+    async fn starter_slash_ping_and_restart_behavior() {{
+{test_body}
+    }}
+}}
+"#
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained Omni-Channel starter template with OmniRuntime, storage wiring, and restart tests"
+)]
+fn render_omni_main(opts: &ProjectOptions, otel_init: &str) -> String {
+    let open_store = kv_open_snippet(opts.storage, "omni.db");
+    let env_import = if opts.storage == StorageBackend::Memory {
+        ""
+    } else {
+        "use std::env;\n"
+    };
+    let test_body = match opts.storage {
+        StorageBackend::Memory => r#"        let peer = ChannelPeer::web("demo-chat", "user-1");
+        let rt = build_runtime(relega_storage::MemoryStore::default());
+        let t1 = rt
+            .dispatch(peer.clone(), OmniEvent::from_text("one"), None)
+            .await
+            .expect("turn 1");
+        let t2 = rt
+            .dispatch(peer.clone(), OmniEvent::from_text("two"), None)
+            .await
+            .expect("turn 2");
+        assert_eq!(t1.state.visits, 1);
+        assert_eq!(t2.state.visits, 2);
+
+        let restarted = build_runtime(relega_storage::MemoryStore::default());
+        let t3 = restarted
+            .dispatch(peer, OmniEvent::from_text("three"), None)
+            .await
+            .expect("turn 3");
+        assert_eq!(t3.state.visits, 1);"#
+            .to_owned(),
+        StorageBackend::Sqlite => r#"        let db_path = unique_temp_db("omni");
+        let _guard = RemoveDbOnDrop(db_path.clone());
+        let peer = ChannelPeer::web("demo-chat", "user-1");
+
+        {
+            let store = relega_sqlite::SqliteStore::open(&db_path).expect("open sqlite");
+            let rt = build_runtime(store);
+            let t1 = rt
+                .dispatch(peer.clone(), OmniEvent::from_text("one"), None)
+                .await
+                .expect("turn 1");
+            let t2 = rt
+                .dispatch(peer.clone(), OmniEvent::from_text("two"), None)
+                .await
+                .expect("turn 2");
+            assert_eq!(t1.state.visits, 1);
+            assert_eq!(t2.state.visits, 2);
+        }
+        assert!(db_path.exists(), "SQLite file must be created on disk");
+
+        let reopened = relega_sqlite::SqliteStore::open(&db_path).expect("reopen sqlite");
+        let restarted = build_runtime(reopened);
+        let t3 = restarted
+            .dispatch(peer, OmniEvent::from_text("three"), None)
+            .await
+            .expect("turn 3");
+        assert_eq!(t3.state.visits, 3);"#
+            .to_owned(),
+        StorageBackend::Postgres => r#"        let peer = ChannelPeer::web("demo-chat", "user-1");
+        let key = OmniKey::per_channel(&peer).storage_key();
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            let store = relega_postgres::PostgresKvStore::connect(url.clone())
+                .await
+                .expect("connect postgres");
+            let _ = store.delete(&key).await;
+            let rt = build_runtime(store);
+            let _ = rt.dispatch(peer.clone(), OmniEvent::from_text("one"), None).await.expect("t1");
+            let _ = rt.dispatch(peer.clone(), OmniEvent::from_text("two"), None).await.expect("t2");
+
+            let reopened = relega_postgres::PostgresKvStore::connect(url)
+                .await
+                .expect("reconnect postgres");
+            let restarted = build_runtime(reopened.clone());
+            let t3 = restarted.dispatch(peer, OmniEvent::from_text("three"), None).await.expect("t3");
+            let _ = reopened.delete(&key).await;
+            assert_eq!(t3.state.visits, 3);
+        } else {
+            let rt = build_runtime(relega_storage::MemoryStore::default());
+            let t1 = rt.dispatch(peer, OmniEvent::from_text("one"), None).await.expect("t1");
+            assert_eq!(t1.state.visits, 1);
+        }"#
+        .to_owned(),
+        StorageBackend::Redis => r#"        let peer = ChannelPeer::web("demo-chat", "user-1");
+        let key = OmniKey::per_channel(&peer).storage_key();
+        if let Ok(url) = std::env::var("REDIS_URL") {
+            let store = relega_redis::RedisKvStore::connect(url.clone())
+                .await
+                .expect("connect redis");
+            let _ = store.delete(&key).await;
+            let rt = build_runtime(store);
+            let _ = rt.dispatch(peer.clone(), OmniEvent::from_text("one"), None).await.expect("t1");
+            let _ = rt.dispatch(peer.clone(), OmniEvent::from_text("two"), None).await.expect("t2");
+
+            let reopened = relega_redis::RedisKvStore::connect(url)
+                .await
+                .expect("reconnect redis");
+            let restarted = build_runtime(reopened.clone());
+            let t3 = restarted.dispatch(peer, OmniEvent::from_text("three"), None).await.expect("t3");
+            let _ = reopened.delete(&key).await;
+            assert_eq!(t3.state.visits, 3);
+        } else {
+            let rt = build_runtime(relega_storage::MemoryStore::default());
+            let t1 = rt.dispatch(peer, OmniEvent::from_text("one"), None).await.expect("t1");
+            assert_eq!(t1.state.visits, 1);
+        }"#
+        .to_owned(),
+    };
+    let sqlite_helpers = if opts.storage == StorageBackend::Sqlite {
+        SQLITE_TEST_HELPERS
+    } else {
+        ""
+    };
+    format!(
+        r#"//! Starter Omni-Channel shared actor generated by `relega new`.
+
+{env_import}use std::error::Error;
 use std::sync::Arc;
 
 use relega::omni::prelude::*;
+use relega_storage::KeyValueStore;
 use serde::{{Deserialize, Serialize}};
-
-{storage_note}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Profile {{
@@ -411,97 +1135,358 @@ impl OmniActor for Echo {{
     type State = Profile;
     type Deps = ();
 
-    fn deps(&self) -> Arc<()> {{ Arc::new(()) }}
+    fn deps(&self) -> Arc<()> {{
+        Arc::new(())
+    }}
 
     async fn handle(&self, state: &mut Profile, ctx: &OmniCtx, event: OmniEvent) {{
         if let OmniEvent::Text {{ text }} = event {{
-            state.visits += 1;
+            state.visits = state.visits.saturating_add(1);
             ctx.reply(format!("[visit #{{}}] {{text}}", state.visits));
         }}
     }}
 }}
 
-#[tokio::main]
-async fn main() {{
-    tracing_subscriber::fmt::init();
-{otel_init}    // Run one local turn before connecting a channel adapter.
-    let peer = ChannelPeer::web("demo-chat", "user-1");
-    let key = OmniKey::per_channel(&peer);
-    let ctx = OmniCtx::for_test(peer, key, OmniI18n::default());
-    let mut profile = Profile::default();
-    Echo.handle(&mut profile, &ctx, OmniEvent::from_text("Hello")).await;
-    tracing::info!(visits = profile.visits, "Demo turn complete");
+fn build_runtime<S: KeyValueStore + Clone>(store: S) -> OmniRuntime<Echo, S> {{
+    OmniRuntime::new(Echo, store)
 }}
-"#
-        ),
-        TemplateKind::Agent => {
-            let host_expr = match opts.storage {
-                StorageBackend::Memory => "relega_storage::MemoryDurableHost::default()",
-                StorageBackend::Sqlite => "relega_sqlite::SqliteDurableHost::open(\"agent.db\")?",
-                StorageBackend::Postgres => {
-                    "relega_postgres::PostgresDurableHost::connect(&env::var(\"DATABASE_URL\")?).await?"
-                }
-                StorageBackend::Redis => {
-                    "relega_redis::RedisDurableHost::connect(&env::var(\"REDIS_URL\")?).await?"
-                }
-            };
-            let mcp_note = if opts.mcp {
-                "    // Wire MCP tools via `relega::mcp::McpClientPool` or expose actors via `relega::mcp::RelegaMcpServer`.\n"
-            } else {
-                ""
-            };
-            let voice_note = if opts.voice {
-                "    // Wire Voice AI via `relega::voice::VoiceAgentPipeline` or `OpenAiRealtimeClient`.\n"
-            } else {
-                ""
-            };
-            format!(
-                r#"//! Starter Durable AI Agent generated by `relega new`.
-
-use std::env;
-use std::error::Error;
-use std::sync::Arc;
-
-use relega::agent::{{
-    AgentConfig, DurableAgentRunner, GuardrailPipeline, OpenAiCompatProvider,
-    PiiRedactionGuardrail, PromptInjectionGuardrail, ToolRegistry,
-}};
-use relega::omni::{{ChannelPeer, OmniKey}};
-
-{storage_note}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {{
     tracing_subscriber::fmt::init();
-{otel_init}{mcp_note}{voice_note}    let api_key = env::var("OPENAI_API_KEY").unwrap_or_else(|_| String::from("demo-key"));
-    let model = env::var("LLM_MODEL").unwrap_or_else(|_| String::from("gpt-4o-mini"));
-    let provider = Arc::new(OpenAiCompatProvider::new("https://api.openai.com/v1", Some(api_key)));
-    let host = {host_expr};
+{otel_init}    {open_store}
+    let runtime = build_runtime(store);
 
+    // Run one local turn with zero external API keys required.
+    let peer = ChannelPeer::web("demo-chat", "user-1");
+    let turn = runtime
+        .dispatch(peer, OmniEvent::from_text("Hello"), None)
+        .await?;
+    tracing::info!(
+        visits = turn.state.visits,
+        replies = turn.replies.len(),
+        "OmniRuntime local turn complete"
+    );
+    Ok(())
+}}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+{sqlite_helpers}
+    #[tokio::test]
+    async fn starter_omni_runtime_and_restart_behavior() {{
+{test_body}
+    }}
+}}
+"#
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained Durable AI Agent starter template with zero-key local fallback and durable restart tests"
+)]
+fn render_agent_main(opts: &ProjectOptions, otel_init: &str) -> String {
+    let host_expr = match opts.storage {
+        StorageBackend::Memory => "relega_storage::MemoryDurableHost::default()",
+        StorageBackend::Sqlite => {
+            "relega_sqlite::SqliteDurableHost::open(env::var(\"RELEGA_DB_PATH\").unwrap_or_else(|_| String::from(\"agent.db\")))?"
+        }
+        StorageBackend::Postgres => {
+            "relega_postgres::PostgresDurableHost::connect(env::var(\"DATABASE_URL\")?).await?"
+        }
+        StorageBackend::Redis => {
+            "relega_redis::RedisDurableHost::connect(env::var(\"REDIS_URL\")?).await?"
+        }
+    };
+    let mcp_note = if opts.mcp {
+        "    // Wire MCP tools via `relega::mcp::McpClientPool` or expose actors via `relega::mcp::RelegaMcpServer`.\n"
+    } else {
+        ""
+    };
+    let voice_note = if opts.voice {
+        "    // Wire Voice AI via `relega::voice::VoiceAgentPipeline` or `OpenAiRealtimeClient`.\n"
+    } else {
+        ""
+    };
+    let test_body = match opts.storage {
+        StorageBackend::Memory => r#"        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(StarterProvider::Local(LocalDemoProvider {
+            calls: Arc::clone(&calls),
+        }));
+        let peer = ChannelPeer::web("demo-chat", "user-1");
+        let key = OmniKey::per_channel(&peer);
+
+        let runner = build_runner("starter-agent", "local-demo", Arc::clone(&provider), relega_storage::MemoryDurableHost::default());
+        let first = runner
+            .start_or_resume("run-1", &key, peer.clone(), "hello", None)
+            .await
+            .expect("first run");
+        assert!(matches!(first, AgentTurnOutcome::Completed { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Fresh in-memory host does not retain prior run after restart.
+        let restarted = build_runner("starter-agent", "local-demo", provider, relega_storage::MemoryDurableHost::default());
+        assert!(DurableHost::actor(restarted.host(), "agent:run-1").await.expect("actor lookup").is_none());"#
+            .to_owned(),
+        StorageBackend::Sqlite => r#"        let db_path = unique_temp_db("agent");
+        let _guard = RemoveDbOnDrop(db_path.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(StarterProvider::Local(LocalDemoProvider {
+            calls: Arc::clone(&calls),
+        }));
+        let peer = ChannelPeer::web("demo-chat", "user-1");
+        let key = OmniKey::per_channel(&peer);
+
+        {
+            let host = relega_sqlite::SqliteDurableHost::open(&db_path).expect("open sqlite");
+            let runner = build_runner("starter-agent", "local-demo", Arc::clone(&provider), host);
+            let first = runner
+                .start_or_resume("run-1", &key, peer.clone(), "hello", None)
+                .await
+                .expect("first run");
+            assert!(matches!(first, AgentTurnOutcome::Completed { .. }));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        assert!(db_path.exists(), "SQLite file must be created on disk");
+
+        // Reopen SQLite after simulated restart: durable state exists and resume replays with 0 extra LLM calls.
+        let host = relega_sqlite::SqliteDurableHost::open(&db_path).expect("reopen sqlite");
+        let restarted = build_runner("starter-agent", "local-demo", provider, host);
+        assert!(DurableHost::actor(restarted.host(), "agent:run-1").await.expect("actor lookup").is_some());
+        let resumed = restarted
+            .start_or_resume("run-1", &key, peer, "hello", None)
+            .await
+            .expect("resume run");
+        assert!(matches!(resumed, AgentTurnOutcome::Completed { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);"#
+            .to_owned(),
+        StorageBackend::Postgres => r#"        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(StarterProvider::Local(LocalDemoProvider {
+            calls: Arc::clone(&calls),
+        }));
+        let peer = ChannelPeer::web("demo-chat", "user-1");
+        let key = OmniKey::per_channel(&peer);
+        let run_id = format!("pg-starter-{}", std::process::id());
+
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            let host = relega_postgres::PostgresDurableHost::connect(url.clone())
+                .await
+                .expect("connect postgres");
+            let runner = build_runner("starter-agent", "local-demo", Arc::clone(&provider), host);
+            let first = runner
+                .start_or_resume(&run_id, &key, peer.clone(), "hello", None)
+                .await
+                .expect("first run");
+            assert!(matches!(first, AgentTurnOutcome::Completed { .. }));
+
+            let reopened = relega_postgres::PostgresDurableHost::connect(url)
+                .await
+                .expect("reconnect postgres");
+            let restarted = build_runner("starter-agent", "local-demo", provider, reopened);
+            assert!(DurableHost::actor(restarted.host(), &format!("agent:{run_id}")).await.expect("actor").is_some());
+            let resumed = restarted
+                .start_or_resume(&run_id, &key, peer, "hello", None)
+                .await
+                .expect("resume run");
+            assert!(matches!(resumed, AgentTurnOutcome::Completed { .. }));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        } else {
+            let runner = build_runner("starter-agent", "local-demo", provider, relega_storage::MemoryDurableHost::default());
+            let first = runner
+                .start_or_resume(&run_id, &key, peer, "hello", None)
+                .await
+                .expect("first run");
+            assert!(matches!(first, AgentTurnOutcome::Completed { .. }));
+        }"#
+        .to_owned(),
+        StorageBackend::Redis => r#"        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(StarterProvider::Local(LocalDemoProvider {
+            calls: Arc::clone(&calls),
+        }));
+        let peer = ChannelPeer::web("demo-chat", "user-1");
+        let key = OmniKey::per_channel(&peer);
+        let run_id = format!("redis-starter-{}", std::process::id());
+
+        if let Ok(url) = std::env::var("REDIS_URL") {
+            let host = relega_redis::RedisDurableHost::connect(url.clone())
+                .await
+                .expect("connect redis");
+            let runner = build_runner("starter-agent", "local-demo", Arc::clone(&provider), host);
+            let first = runner
+                .start_or_resume(&run_id, &key, peer.clone(), "hello", None)
+                .await
+                .expect("first run");
+            assert!(matches!(first, AgentTurnOutcome::Completed { .. }));
+
+            let reopened = relega_redis::RedisDurableHost::connect(url)
+                .await
+                .expect("reconnect redis");
+            let restarted = build_runner("starter-agent", "local-demo", provider, reopened);
+            assert!(DurableHost::actor(restarted.host(), &format!("agent:{run_id}")).await.expect("actor").is_some());
+            let resumed = restarted
+                .start_or_resume(&run_id, &key, peer, "hello", None)
+                .await
+                .expect("resume run");
+            assert!(matches!(resumed, AgentTurnOutcome::Completed { .. }));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        } else {
+            let runner = build_runner("starter-agent", "local-demo", provider, relega_storage::MemoryDurableHost::default());
+            let first = runner
+                .start_or_resume(&run_id, &key, peer, "hello", None)
+                .await
+                .expect("first run");
+            assert!(matches!(first, AgentTurnOutcome::Completed { .. }));
+        }"#
+        .to_owned(),
+    };
+    let sqlite_helpers = if opts.storage == StorageBackend::Sqlite {
+        SQLITE_TEST_HELPERS
+    } else {
+        ""
+    };
+    format!(
+        r#"//! Starter Durable AI Agent generated by `relega new`.
+
+use std::env;
+use std::error::Error;
+use std::sync::Arc;
+use std::sync::atomic::{{AtomicUsize, Ordering}};
+
+use relega::agent::{{
+    AgentConfig, AgentTurnOutcome, DurableAgentRunner, GuardrailPipeline, LlmFuture, LlmProvider,
+    LlmRequest, LlmResponse, OpenAiCompatProvider, PiiRedactionGuardrail,
+    PromptInjectionGuardrail, ProviderError, TokenUsage, ToolRegistry,
+}};
+use relega::omni::{{ChannelPeer, OmniKey}};
+use relega_storage::DurableHost;
+
+/// Local zero-key fallback provider used when `OPENAI_API_KEY` is not set.
+struct LocalDemoProvider {{
+    calls: Arc<AtomicUsize>,
+}}
+
+impl LlmProvider for LocalDemoProvider {{
+    fn provider_name(&self) -> &'static str {{
+        "local-demo"
+    }}
+
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_, Result<LlmResponse, ProviderError>> {{
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let prompt = request
+            .messages
+            .last()
+            .map_or_else(String::new, |msg| msg.text_content());
+        Box::pin(async move {{
+            Ok(LlmResponse {{
+                content: Some(format!("[local-demo #{{call}}] Echo: {{prompt}}")),
+                reasoning: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: Some(String::from("stop")),
+            }})
+        }})
+    }}
+}}
+
+enum StarterProvider {{
+    OpenAi(OpenAiCompatProvider),
+    Local(LocalDemoProvider),
+}}
+
+impl LlmProvider for StarterProvider {{
+    fn provider_name(&self) -> &'static str {{
+        match self {{
+            Self::OpenAi(inner) => inner.provider_name(),
+            Self::Local(inner) => inner.provider_name(),
+        }}
+    }}
+
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_, Result<LlmResponse, ProviderError>> {{
+        match self {{
+            Self::OpenAi(inner) => inner.complete(request),
+            Self::Local(inner) => inner.complete(request),
+        }}
+    }}
+}}
+
+fn build_runner<H: DurableHost>(
+    name: &str,
+    model: &str,
+    provider: Arc<StarterProvider>,
+    host: H,
+) -> DurableAgentRunner<StarterProvider, H> {{
     let guardrails = GuardrailPipeline::new()
         .with_input(PromptInjectionGuardrail::new())
         .with_output(PiiRedactionGuardrail::new());
 
-    let runner = DurableAgentRunner::new(
-        AgentConfig::new("{name}", &model),
-        provider,
-        ToolRegistry::new(),
-        host,
-    )
-    .with_guardrails(guardrails);
+    DurableAgentRunner::new(AgentConfig::new(name, model), provider, ToolRegistry::new(), host)
+        .with_guardrails(guardrails)
+}}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {{
+    tracing_subscriber::fmt::init();
+{otel_init}{mcp_note}{voice_note}    let model = env::var("LLM_MODEL").unwrap_or_else(|_| String::from("gpt-4o-mini"));
+    let provider = match env::var("OPENAI_API_KEY") {{
+        Ok(api_key) if !api_key.trim().is_empty() => Arc::new(StarterProvider::OpenAi(
+            OpenAiCompatProvider::new("https://api.openai.com/v1", Some(api_key)),
+        )),
+        _ => {{
+            tracing::info!("OPENAI_API_KEY unset; running in zero-key local demo mode");
+            Arc::new(StarterProvider::Local(LocalDemoProvider {{
+                calls: Arc::new(AtomicUsize::new(0)),
+            }}))
+        }}
+    }};
+    let host = {host_expr};
+    let runner = build_runner("{name}", &model, provider, host);
 
     let peer = ChannelPeer::web("demo-chat", "user-1");
     let key = OmniKey::per_channel(&peer);
-    tracing::info!(actor = %key.storage_key(), "DurableAgentRunner ready");
-    let _ = runner;
+    let outcome = runner
+        .start_or_resume("demo-run-1", &key, peer, "Hello from Relega!", None)
+        .await?;
+    tracing::info!(actor = %key.storage_key(), ?outcome, "DurableAgentRunner turn complete");
     Ok(())
 }}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+{sqlite_helpers}
+    #[tokio::test]
+    async fn starter_agent_durable_run_and_restart_behavior() {{
+{test_body}
+    }}
+}}
 "#,
-                name = opts.name
-            )
+        name = opts.name
+    )
+}
+
+const SQLITE_TEST_HELPERS: &str = r#"
+    fn unique_temp_db(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "relega-starter-{tag}-{}-{nanos}.db",
+            std::process::id()
+        ))
+    }
+
+    struct RemoveDbOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveDbOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
         }
     }
-}
+"#;
 
 fn render_env_example(opts: &ProjectOptions) -> String {
     let mut out = String::from("RUST_LOG=info\n");

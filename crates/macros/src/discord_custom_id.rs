@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use proc_macro::{Delimiter, Group, Ident, Literal, Span, TokenStream, TokenTree};
 
+use crate::discord_commands::default_discord_crate_path;
 use crate::{Error, Tokens, attributes, is_ident, parse_string_literal};
 
 const MAX_CUSTOM_ID_BYTES: usize = 100;
@@ -78,7 +79,7 @@ pub(crate) fn expand_custom_id(input: TokenStream) -> Result<TokenStream, Error>
 }
 
 fn parse_opts(tokens: &mut Tokens) -> Result<CustomIdOpts, Error> {
-    let mut crate_path = String::from("::relega_discord");
+    let mut crate_path = default_discord_crate_path();
     let mut prefix: Option<(String, Span)> = None;
     let mut separator = String::from(":");
 

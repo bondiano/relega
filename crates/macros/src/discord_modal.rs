@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use proc_macro::{Delimiter, Group, Literal, Span, TokenStream, TokenTree};
 
+use crate::discord_commands::default_discord_crate_path;
 use crate::{Error, Tokens, attributes, is_ident, parse_string_literal};
 
 const MAX_MODAL_TITLE_LEN: usize = 45;
@@ -31,7 +32,7 @@ struct ModalFieldOpts {
 }
 
 fn parse_container_opts(tokens: &mut Tokens) -> Result<ModalContainerOpts, Error> {
-    let mut crate_path = String::from("::relega_discord");
+    let mut crate_path = default_discord_crate_path();
     let mut id: Option<(String, Span)> = None;
     let mut title: Option<(String, Span)> = None;
 
@@ -319,21 +320,21 @@ pub(crate) fn expand_discord_modal(input: TokenStream) -> Result<TokenStream, Er
 
         let widget_code = match kind {
             "checkbox" => format!(
-                "::relega_discord_types::components::ModalLabelChild::Checkbox(\
-                    ::relega_discord_types::models::CheckboxComponentForModalRequest {{\
+                "{cp}::types::components::ModalLabelChild::Checkbox(\
+                    {cp}::types::models::CheckboxComponentForModalRequest {{\
                         custom_id: ::std::string::String::from({cid_lit}),\
                         default: ::core::option::Option::None,\
                         id: ::core::option::Option::None,\
-                        r#type: ::relega_discord_types::models::MessageComponentTypes::Checkbox,\
+                        r#type: {cp}::types::models::MessageComponentTypes::Checkbox,\
                     }}\
                 )"
             ),
             "color" => format!(
-                "::relega_discord_types::components::ModalLabelChild::ColorPicker(\
-                    ::relega_discord_types::models::ColorPickerComponentForModalRequest {{\
+                "{cp}::types::components::ModalLabelChild::ColorPicker(\
+                    {cp}::types::models::ColorPickerComponentForModalRequest {{\
                         custom_id: ::std::string::String::from({cid_lit}),\
                         id: ::core::option::Option::None,\
-                        r#type: ::relega_discord_types::models::MessageComponentTypes::Unknown(20),\
+                        r#type: {cp}::types::models::MessageComponentTypes::Unknown(20),\
                         value: ::core::option::Option::None,\
                     }}\
                 )"
@@ -344,8 +345,8 @@ pub(crate) fn expand_discord_modal(input: TokenStream) -> Result<TokenStream, Er
                     _ => "Short",
                 };
                 format!(
-                    "::relega_discord_types::components::ModalLabelChild::TextInput(\
-                        ::relega_discord_types::models::TextInputComponentForModalRequest {{\
+                    "{cp}::types::components::ModalLabelChild::TextInput(\
+                        {cp}::types::models::TextInputComponentForModalRequest {{\
                             custom_id: ::std::string::String::from({cid_lit}),\
                             id: ::core::option::Option::None,\
                             label: ::core::option::Option::None,\
@@ -353,8 +354,8 @@ pub(crate) fn expand_discord_modal(input: TokenStream) -> Result<TokenStream, Er
                             min_length: {min_expr},\
                             placeholder: {ph_expr},\
                             required: ::core::option::Option::Some({required}),\
-                            style: ::relega_discord_types::models::TextInputStyleTypes::{style_variant},\
-                            r#type: ::relega_discord_types::models::MessageComponentTypes::TextInput,\
+                            style: {cp}::types::models::TextInputStyleTypes::{style_variant},\
+                            r#type: {cp}::types::models::MessageComponentTypes::TextInput,\
                             value: ::core::option::Option::None,\
                         }}\
                     )"
@@ -364,8 +365,8 @@ pub(crate) fn expand_discord_modal(input: TokenStream) -> Result<TokenStream, Er
 
         let _ = write!(
             components_code,
-            "::relega_discord_types::components::ModalComponent::Label(\
-                ::relega_discord_types::components::modal_label({label_lit}, {desc_expr}, {widget_code})\
+            "{cp}::types::components::ModalComponent::Label(\
+                {cp}::types::components::modal_label({label_lit}, {desc_expr}, {widget_code})\
             ),"
         );
 
@@ -397,8 +398,8 @@ pub(crate) fn expand_discord_modal(input: TokenStream) -> Result<TokenStream, Er
         "impl {cp}::modal::DiscordModal for {struct_name} {{\
             const CUSTOM_ID: &'static str = {id_lit};\
             const TITLE: &'static str = {title_lit};\
-            fn build_modal() -> ::relega_discord_types::models::ModalInteractionCallbackRequest {{\
-                ::relega_discord_types::components::modal(\
+            fn build_modal() -> {cp}::types::models::ModalInteractionCallbackRequest {{\
+                {cp}::types::components::modal(\
                     Self::CUSTOM_ID,\
                     Self::TITLE,\
                     ::std::vec![{components_code}],\

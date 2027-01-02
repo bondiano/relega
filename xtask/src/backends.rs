@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use miette::{IntoDiagnostic, Result, WrapErr, bail, miette};
 
 use crate::command;
+use crate::consumer::run_cli_starters_for_backends;
+use crate::root;
 
 const BACKENDS_LABEL: &str = "relega.test.backends=1";
 
@@ -109,6 +111,9 @@ pub(super) fn run() -> Result<()> {
             ("RELEGA_REDIS_BACKEND_LABEL", "valkey"),
         ],
     )?;
+
+    eprintln!("=== Running generated CLI starters against live PostgreSQL & Redis ===");
+    run_cli_starters_for_backends(root(), &pg_url, &redis_url)?;
 
     drop(owned);
     Ok(())
