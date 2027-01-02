@@ -16,9 +16,11 @@ use thiserror::Error;
 #[cfg(feature = "client")]
 use tokio::time::sleep;
 
+#[cfg(feature = "client")]
+use crate::types::SlackBotToken;
 use crate::types::{
     AssistantSetStatusRequest, AuthTestResponse, OpenViewRequest, PostEphemeralRequest,
-    PostMessageRequest, SlackApiEnvelope, SlackAppToken, SlackBotToken, SlackMessageReceipt,
+    PostMessageRequest, SlackApiEnvelope, SlackAppToken, SlackMessageReceipt,
     SocketModeOpenResponse, UpdateMessageRequest,
 };
 

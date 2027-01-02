@@ -16,11 +16,13 @@ pub mod runners;
 pub mod runtime;
 pub mod stream;
 pub mod support;
+pub mod support_embed;
 mod sync;
 pub mod ui;
 
 pub use adapter::{
-    ChannelCapabilities, FormCapability, OmniChannelAdapter, StreamingCapability,
+    AttachmentPolicy, AttachmentValidation, ChannelCapabilities, ChannelMutationSupport,
+    FormCapability, OmniChannelAdapter, StreamingCapability, UnsupportedOpBehavior,
     adapt_screen_to_capabilities,
 };
 pub use bot::{OmniBot, OmniSession};
@@ -58,11 +60,18 @@ pub use runtime::{
 };
 pub use stream::{OmniStreamCollector, OmniStreamConfig, OmniStreamFrame, OmniStreamSpec};
 pub use support::{
-    CaseMessage, CaseStatus, DeliveryJob, DeliveryStepOutcome, DiscordThreadBinding,
-    DiscordThreadRouter, ReconcileDeliveryAction, RemoteCopyLink, RemoteLookupKey,
-    RemoteMessageRef, SupportCase, SupportCaseHost, SupportCommand, SupportDeliveryMeta,
-    SupportDeliveryWorker, SupportEvent, SupportHostError, SupportRejection, SupportSubmitOutcome,
-    WebCaseFrame, WebHistoryPoll, WebSupportSessionHub, WebTabSession,
+    AttachmentDeliveryReport, CaseAttachmentRef, CaseMessage, CaseStatus, DeliveryJob,
+    DeliveryJobKind, DeliveryStepOutcome, DiscordThreadBinding, DiscordThreadRouter,
+    EphemeralSignal, EphemeralSignalBus, EphemeralSignalKind, ReconcileDeliveryAction,
+    RemoteCopyLink, RemoteLookupKey, RemoteMessageRef, SupportCase, SupportCaseHost,
+    SupportCommand, SupportDeliveryMeta, SupportDeliveryWorker, SupportEvent, SupportHostError,
+    SupportRejection, SupportSubmitOutcome, WebCaseFrame, WebHistoryPoll, WebSupportSessionHub,
+    WebTabSession,
+};
+pub use support_embed::{
+    DefaultSupportAuthPolicy, DefaultSupportRoutePolicy, LinkedAccountMigrationReport,
+    SupportAction, SupportAuthPolicy, SupportDesk, SupportDeskError, SupportPrincipal,
+    SupportRoutePolicy,
 };
 pub use ui::{
     ChannelOptionExt, ChannelOptions, DiscordOptions, OmniAttachment, OmniAttachmentKind,

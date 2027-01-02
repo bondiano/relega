@@ -2,6 +2,8 @@
 //! declarations ([`ChannelCapabilities`]) enabling graceful UI, form, and streaming degradation
 //! across Telegram, Discord, Web, Slack, `WhatsApp`, Matrix, and custom third-party channels.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::channel::ChannelId;
@@ -212,6 +214,258 @@ impl ChannelCapabilities {
             "matrix" => Self::matrix(),
             _ => Self::minimal_text(),
         }
+    }
+}
+
+/// Policy describing what a channel does when a canonical edit or delete mutation is not
+/// natively supported by the destination platform (`M14`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedOpBehavior {
+    /// Surface an explicit `UnsupportedOperation` status on the copy without pretending success.
+    ExplicitStatus,
+    /// Post or edit a visible tombstone placeholder when native deletion is unavailable.
+    TombstoneEdit,
+    /// Audit and skip delivery while preserving canonical history state.
+    IgnoreWithAudit,
+}
+
+/// Explicit per-channel mutation, reaction, and ephemeral signal support matrix (`M14`, `M16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declares independent per-channel feature support flags"
+)]
+pub struct ChannelMutationSupport {
+    /// Whether posted messages can be edited in place on this channel.
+    pub supports_edit: bool,
+    /// Whether posted messages can be deleted on this channel.
+    pub supports_delete: bool,
+    /// Whether emoji reactions add/remove are supported on this channel.
+    pub supports_reactions: bool,
+    /// Whether ephemeral typing / presence indicators are supported on this channel.
+    pub supports_typing_signal: bool,
+    /// Behavior when an edit is attempted and `supports_edit == false`.
+    pub unsupported_edit_behavior: UnsupportedOpBehavior,
+    /// Behavior when a delete is attempted and `supports_delete == false`.
+    pub unsupported_delete_behavior: UnsupportedOpBehavior,
+    /// Human-readable operational note documenting platform caveats.
+    pub notes: &'static str,
+}
+
+impl ChannelMutationSupport {
+    /// Resolve mutation/reaction/signal support for a canonical channel tag (`"telegram"`,
+    /// `"discord"`, `"web"`, `"slack"`, `"whatsapp"`, `"matrix"`, or custom channels).
+    #[must_use]
+    pub fn for_channel_str(channel: &str) -> Self {
+        match channel {
+            "telegram" => Self {
+                supports_edit: true,
+                supports_delete: true,
+                supports_reactions: true,
+                supports_typing_signal: true,
+                unsupported_edit_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                unsupported_delete_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                notes: "Telegram Bot API supports editMessageText, deleteMessage (48h window), setMessageReaction, and sendChatAction(typing).",
+            },
+            "discord" => Self {
+                supports_edit: true,
+                supports_delete: true,
+                supports_reactions: true,
+                supports_typing_signal: true,
+                unsupported_edit_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                unsupported_delete_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                notes: "Discord API v10 supports PATCH/DELETE channel messages, PUT/DELETE reactions, and POST typing indicator.",
+            },
+            "web" => Self {
+                supports_edit: true,
+                supports_delete: true,
+                supports_reactions: true,
+                supports_typing_signal: true,
+                unsupported_edit_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                unsupported_delete_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                notes: "Relega WebRooms/WS supports live edit/delete/reaction frames and droppable typing frames.",
+            },
+            "slack" => Self {
+                supports_edit: true,
+                supports_delete: true,
+                supports_reactions: true,
+                supports_typing_signal: false,
+                unsupported_edit_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                unsupported_delete_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                notes: "Slack supports chat.update, chat.delete, reactions.add/remove; Slack Bot API has no generic typing indicator (assistant.threads.setStatus is AI-thread only).",
+            },
+            "whatsapp" => Self {
+                supports_edit: false,
+                supports_delete: false,
+                supports_reactions: true,
+                supports_typing_signal: false,
+                unsupported_edit_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                unsupported_delete_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                notes: "WhatsApp Cloud API does not support editing or deleting sent bot messages; reactions are supported.",
+            },
+            "matrix" => Self {
+                supports_edit: true,
+                supports_delete: true,
+                supports_reactions: true,
+                supports_typing_signal: true,
+                unsupported_edit_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                unsupported_delete_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                notes: "Matrix supports m.replace edits, m.room.redaction deletes, m.reaction, and ephemeral typing EDU.",
+            },
+            _ => Self {
+                supports_edit: false,
+                supports_delete: false,
+                supports_reactions: false,
+                supports_typing_signal: false,
+                unsupported_edit_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                unsupported_delete_behavior: UnsupportedOpBehavior::ExplicitStatus,
+                notes: "Minimal text channel: edits, deletes, reactions, and typing indicators are unsupported and surfaced explicitly.",
+            },
+        }
+    }
+
+    /// Resolve mutation/reaction/signal support for `channel`.
+    #[must_use]
+    pub fn for_channel(channel: &ChannelId) -> Self {
+        Self::for_channel_str(channel.as_str())
+    }
+}
+
+/// Result of validating one outbound or re-fetched attachment against an [`AttachmentPolicy`] (`M15`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AttachmentValidation {
+    /// Attachment satisfies size, MIME type, TTL, and access constraints.
+    Allowed,
+    /// Attachment exceeds the channel's byte-size ceiling.
+    RejectedSizeLimit {
+        /// Actual attachment size in bytes.
+        size_bytes: u64,
+        /// Channel maximum allowed bytes.
+        max_bytes: u64,
+    },
+    /// Attachment MIME type is outside the channel's allowlist.
+    RejectedMimeType {
+        /// Rejected MIME type string.
+        mime_type: String,
+    },
+    /// Attachment download link or cached reference expired past TTL.
+    Expired {
+        /// Creation timestamp in epoch milliseconds.
+        created_at_ms: u64,
+        /// Expiration timestamp in epoch milliseconds.
+        expires_at_ms: u64,
+        /// Evaluation clock timestamp in epoch milliseconds.
+        now_ms: u64,
+    },
+    /// Requesting or receiving participant's access was revoked before delivery or re-fetch.
+    AccessRevoked,
+}
+
+/// Per-adapter attachment size, MIME type, link TTL, and re-fetch authorization policy (`M15`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentPolicy {
+    /// Maximum allowed attachment size in bytes.
+    pub max_bytes: u64,
+    /// Allowed MIME type prefixes (for example `"image/"`, `"application/pdf"`, `"text/plain"`).
+    pub allowed_mime_prefixes: Vec<String>,
+    /// Maximum validity window for attachment links / cached tokens before re-fetch is rejected.
+    pub link_ttl: Duration,
+    /// Require active case access whenever a participant attempts to download or re-fetch the file.
+    pub require_active_access_on_refetch: bool,
+}
+
+impl AttachmentPolicy {
+    /// Default attachment limits and allowlist for `channel`.
+    #[must_use]
+    pub fn for_channel(channel: &ChannelId) -> Self {
+        let common_mimes = vec![
+            String::from("image/"),
+            String::from("application/pdf"),
+            String::from("text/plain"),
+            String::from("text/csv"),
+            String::from("application/json"),
+            String::from("audio/"),
+            String::from("video/"),
+        ];
+        match channel.as_str() {
+            "telegram" => Self {
+                max_bytes: 50 * 1024 * 1024,
+                allowed_mime_prefixes: common_mimes,
+                link_ttl: Duration::from_hours(1),
+                require_active_access_on_refetch: true,
+            },
+            "discord" => Self {
+                max_bytes: 25 * 1024 * 1024,
+                allowed_mime_prefixes: common_mimes,
+                link_ttl: Duration::from_hours(24),
+                require_active_access_on_refetch: true,
+            },
+            "web" => Self {
+                max_bytes: 20 * 1024 * 1024,
+                allowed_mime_prefixes: common_mimes,
+                link_ttl: Duration::from_mins(15),
+                require_active_access_on_refetch: true,
+            },
+            "slack" => Self {
+                max_bytes: 100 * 1024 * 1024,
+                allowed_mime_prefixes: common_mimes,
+                link_ttl: Duration::from_hours(12),
+                require_active_access_on_refetch: true,
+            },
+            _ => Self {
+                max_bytes: 10 * 1024 * 1024,
+                allowed_mime_prefixes: vec![
+                    String::from("image/"),
+                    String::from("application/pdf"),
+                    String::from("text/plain"),
+                ],
+                link_ttl: Duration::from_mins(30),
+                require_active_access_on_refetch: true,
+            },
+        }
+    }
+
+    /// Evaluate an attachment's authorization, expiry, size limit, and MIME type deterministically.
+    #[must_use]
+    pub fn validate(
+        &self,
+        size_bytes: u64,
+        mime_type: &str,
+        created_at_ms: u64,
+        now_ms: u64,
+        has_active_access: bool,
+    ) -> AttachmentValidation {
+        if self.require_active_access_on_refetch && !has_active_access {
+            return AttachmentValidation::AccessRevoked;
+        }
+        let ttl_ms = u64::try_from(self.link_ttl.as_millis()).unwrap_or(u64::MAX);
+        let expires_at_ms = created_at_ms.saturating_add(ttl_ms);
+        if now_ms >= expires_at_ms {
+            return AttachmentValidation::Expired {
+                created_at_ms,
+                expires_at_ms,
+                now_ms,
+            };
+        }
+        if size_bytes > self.max_bytes {
+            return AttachmentValidation::RejectedSizeLimit {
+                size_bytes,
+                max_bytes: self.max_bytes,
+            };
+        }
+        let normalized = mime_type.trim().to_ascii_lowercase();
+        let allowed = self
+            .allowed_mime_prefixes
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix.as_str()));
+        if !allowed {
+            return AttachmentValidation::RejectedMimeType {
+                mime_type: mime_type.to_owned(),
+            };
+        }
+        AttachmentValidation::Allowed
     }
 }
 

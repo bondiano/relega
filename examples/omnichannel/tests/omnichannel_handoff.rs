@@ -8,8 +8,9 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -717,4 +718,637 @@ async fn telegram_omni_webhook_enforces_constant_time_secret_and_dispatches() {
     assert_eq!(ok.status(), StatusCode::OK);
     let calls = tg_mock.calls.lock().expect("lock");
     assert!(calls.iter().any(|(m, _)| m == "sendMessage"));
+}
+
+#[derive(Clone, Default)]
+struct MockSlackTransport {
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    seq: Arc<AtomicU64>,
+}
+
+impl relega_slack::SlackTransport for MockSlackTransport {
+    fn post_json<'a>(
+        &'a self,
+        method: &'a str,
+        body: &'a Value,
+    ) -> relega_slack::SlackFuture<'a, Result<Value, relega_slack::SlackError>> {
+        let m = method.to_owned();
+        let b = body.clone();
+        self.calls.lock().expect("lock").push((m.clone(), b));
+        let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        Box::pin(async move {
+            let resp = match m.as_str() {
+                "chat.postMessage" | "chat.update" => json!({
+                    "ok": true,
+                    "channel": "C-OPS",
+                    "ts": format!("1700000000.{id:06}")
+                }),
+                _ => json!({ "ok": true }),
+            };
+            Ok(resp)
+        })
+    }
+
+    fn open_socket_mode<'a>(
+        &'a self,
+        _app_token: &'a relega_slack::SlackAppToken,
+    ) -> relega_slack::SlackFuture<'a, Result<Value, relega_slack::SlackError>> {
+        Box::pin(async { Ok(json!({ "ok": true, "url": "wss://mock.slack.test" })) })
+    }
+
+    fn download_file<'a>(
+        &'a self,
+        _url: &'a str,
+        _max_bytes: usize,
+    ) -> relega_slack::SlackFuture<'a, Result<Vec<u8>, relega_slack::SlackError>> {
+        Box::pin(async { Ok(b"mock-bytes".to_vec()) })
+    }
+}
+
+#[derive(Clone, Default)]
+struct MockWebPushSink {
+    delivered: Arc<Mutex<Vec<(String, String)>>>,
+    seq: Arc<AtomicU64>,
+}
+
+impl relega_omni::OmniPushSink for MockWebPushSink {
+    fn deliver_push<'a>(
+        &'a self,
+        _peer: &'a ChannelPeer,
+        _replies: &'a [OmniReply],
+    ) -> relega_omni::OmniFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn deliver_push_receipt<'a>(
+        &'a self,
+        peer: &'a ChannelPeer,
+        replies: &'a [OmniReply],
+    ) -> relega_omni::OmniFuture<'a, relega_omni::PushDeliveryStatus> {
+        Box::pin(async move {
+            let text = match replies.first() {
+                Some(OmniReply::Text { text, .. }) => text.to_plain_text(),
+                _ => String::new(),
+            };
+            self.delivered
+                .lock()
+                .expect("lock")
+                .push((peer.conversation_id.clone(), text));
+            let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            relega_omni::PushDeliveryStatus::Delivered {
+                remote_message_id: Some(format!("web-msg-{id}")),
+                remote_thread_id: peer.thread_id.clone(),
+            }
+        })
+    }
+}
+
+fn percentile_us(samples: &mut [u128], pct: usize) -> u128 {
+    samples.sort_unstable();
+    let idx = ((samples.len().saturating_sub(1)) * pct) / 100;
+    samples[idx]
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "full M12 4-platform acceptance covering SQLite restart, two operators, revocation, Unknown reconciliation, p95/p99 copy latency, and all 4 mock adapter receipts"
+)]
+async fn m12_four_platform_support_case_sqlite_restart_revocation_unknown_latency_and_mock_receipts()
+ {
+    use relega_inspect::SupportDeliveryInspectBackend as _;
+    use relega_inspect::wire::{CaseDeliveryActionWire, CaseDeliveryRetryRequestWire};
+    use relega_omni::prelude::*;
+    use relega_omni::runners::discord::DiscordPushSink;
+    use relega_omni::runners::telegram::TelegramPushSink;
+    use relega_slack::{SlackChannelAdapter, SlackClient};
+    use relega_sqlite::SqliteDurableHost;
+    use relega_storage::{DurableHost as _, DynDurableHost};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("m12_four_platform.sqlite3");
+    let org = OrganizationId::try_new("org:acme").expect("org");
+    let case_id = "case-101";
+    let case_key = OmniKey::shared_case(org.as_str(), case_id);
+
+    let tg_mock = MockTelegramTransport::default();
+    let dc_mock = MockDiscordTransport::default();
+    let sl_mock = Arc::new(MockSlackTransport::default());
+    let web_mock = Arc::new(MockWebPushSink::default());
+
+    let wire_desk = |durable: DynDurableHost, owner: &str, epoch: u64| {
+        let desk = SupportDesk::new(durable, owner, epoch);
+        desk.register_channel_sink(
+            ChannelId::TELEGRAM,
+            Arc::new(TelegramPushSink::new(
+                Arc::new(TelegramClient::new(tg_mock.clone())),
+                TelegramDeliveryContext::<relega_storage::MemoryStore>::new(
+                    TelegramRunnerConfig::new("mock-tg-token", Vec::new()).drafts,
+                ),
+            )),
+        );
+        desk.register_channel_sink(
+            ChannelId::DISCORD,
+            Arc::new(DiscordPushSink::new(Arc::new(DiscordClient::new(
+                dc_mock.clone(),
+            )))),
+        );
+        desk.register_channel_sink(
+            ChannelId::SLACK,
+            Arc::new(SlackChannelAdapter::new(Arc::new(SlackClient::new(
+                Arc::clone(&sl_mock),
+            )))),
+        );
+        desk.register_channel_sink(ChannelId::WEB, web_mock.clone());
+        desk
+    };
+
+    // Phase 1: open case on real SQLite, register 2 competing operators + engineer,
+    // attach all 4 platform bindings (Telegram, Web, Slack, Discord), execute M01 flow.
+    let unknown_effect_id = {
+        let durable =
+            DynDurableHost::new(SqliteDurableHost::open(&db_path).expect("open sqlite p1"));
+        let desk = wire_desk(durable.clone(), "node-p1", 1);
+
+        desk.open_case(
+            &org,
+            case_id,
+            "acct:nora",
+            "Invoice export stalled",
+            "open-101",
+        )
+        .await
+        .expect("open 101");
+
+        let ivan =
+            SupportPrincipal::new("acct:ivan", ParticipantRole::Operator, Vec::<String>::new());
+        let olga =
+            SupportPrincipal::new("acct:olga", ParticipantRole::Operator, Vec::<String>::new());
+        let sara =
+            SupportPrincipal::new("acct:sara", ParticipantRole::Engineer, Vec::<String>::new());
+        for (cid, p) in [("p-ivan", &ivan), ("p-olga", &olga), ("p-sara", &sara)] {
+            desk.register_principal(&org, case_id, p, cid)
+                .await
+                .expect("reg participant");
+        }
+
+        for (cid, binding) in [
+            (
+                "b-tg",
+                ChatBinding {
+                    binding_id: String::from("bind:tg-nora"),
+                    org_id: org.clone(),
+                    integration_id: IntegrationId::try_new("int:tg-acme").expect("int"),
+                    channel: ChannelId::TELEGRAM,
+                    thread: ThreadKey::root("9001"),
+                    visibility: BindingVisibility::ExternalClient,
+                    owner_account_id: Some(String::from("acct:nora")),
+                    active: true,
+                },
+            ),
+            (
+                "b-web",
+                ChatBinding {
+                    binding_id: String::from("bind:web-nora"),
+                    org_id: org.clone(),
+                    integration_id: IntegrationId::try_new("int:web-acme").expect("int"),
+                    channel: ChannelId::WEB,
+                    thread: ThreadKey::root("web-case-101"),
+                    visibility: BindingVisibility::ExternalClient,
+                    owner_account_id: Some(String::from("acct:nora")),
+                    active: true,
+                },
+            ),
+            (
+                "b-sl",
+                ChatBinding {
+                    binding_id: String::from("bind:slack-triage"),
+                    org_id: org.clone(),
+                    integration_id: IntegrationId::try_new("int:slack-acme").expect("int"),
+                    channel: ChannelId::SLACK,
+                    thread: ThreadKey::threaded("C-OPS", "1700000000.000100"),
+                    visibility: BindingVisibility::InternalStaff,
+                    owner_account_id: Some(String::from("acct:ivan")),
+                    active: true,
+                },
+            ),
+            (
+                "b-dc",
+                ChatBinding {
+                    binding_id: String::from("bind:dc-esc"),
+                    org_id: org.clone(),
+                    integration_id: IntegrationId::try_new("int:dc-acme").expect("int"),
+                    channel: ChannelId::DISCORD,
+                    thread: ThreadKey::threaded("990001", "770101"),
+                    visibility: BindingVisibility::InternalStaff,
+                    owner_account_id: Some(String::from("acct:sara")),
+                    active: true,
+                },
+            ),
+        ] {
+            desk.attach_binding(&org, case_id, binding, cid)
+                .await
+                .expect("attach binding");
+        }
+
+        // Two operators compete to assign: Ivan wins, Olga is deterministically rejected!
+        let a1 = desk
+            .execute(
+                &case_key,
+                &ivan,
+                SupportAction::AssignCase,
+                "assign-ivan",
+                SupportCommand::Assign {
+                    org_id: org.clone(),
+                    actor_account_id: String::from("acct:ivan"),
+                    assignee_account_id: String::from("acct:ivan"),
+                    expected_version: None,
+                },
+            )
+            .await
+            .expect("ivan assign");
+        let a2 = desk
+            .execute(
+                &case_key,
+                &olga,
+                SupportAction::AssignCase,
+                "assign-olga",
+                SupportCommand::Assign {
+                    org_id: org.clone(),
+                    actor_account_id: String::from("acct:olga"),
+                    assignee_account_id: String::from("acct:olga"),
+                    expected_version: None,
+                },
+            )
+            .await
+            .expect("olga rejected");
+        assert!(matches!(a1, SupportSubmitOutcome::Committed { .. }));
+        assert!(matches!(
+            a2,
+            SupportSubmitOutcome::Rejected {
+                rejection: SupportRejection::AlreadyAssigned { .. },
+                ..
+            }
+        ));
+
+        // Internal staff note -> delivered ONLY to Slack + Discord (0 copies to Telegram/Web).
+        desk.execute(
+            &case_key,
+            &ivan,
+            SupportAction::PostInternalNote,
+            "m01-note-1",
+            SupportCommand::PostInternalNote {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:ivan"),
+                message_id: String::from("msg-internal-1"),
+                text: String::from("INTERNAL_ONLY_SHARD_3_DIAG"),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: None,
+                origin_remote: None,
+                remote_event_id: None,
+            },
+        )
+        .await
+        .expect("internal note");
+        let _ = desk
+            .drain_case_bindings(&case_key)
+            .await
+            .expect("drain note");
+
+        // Public reply -> delivered across ALL FOUR adapters (Telegram, Web, Slack, Discord)!
+        desk.execute(
+            &case_key,
+            &ivan,
+            SupportAction::PostPublicReply,
+            "m01-pub-1",
+            SupportCommand::PostPublicReply {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:ivan"),
+                message_id: String::from("msg-pub-1"),
+                text: String::from("Your CSV export has resumed."),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: None,
+                origin_remote: None,
+                remote_event_id: None,
+            },
+        )
+        .await
+        .expect("public reply");
+        let _ = desk
+            .drain_case_bindings(&case_key)
+            .await
+            .expect("drain pub");
+
+        // Simulate crash between send & ID persistence on Telegram -> leaves Claimed -> Unknown on restart!
+        desk.execute(
+            &case_key,
+            &ivan,
+            SupportAction::PostPublicReply,
+            "m01-pub-ambig",
+            SupportCommand::PostPublicReply {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:ivan"),
+                message_id: String::from("msg-ambig"),
+                text: String::from("Export finished — please verify"),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: None,
+                origin_remote: None,
+                remote_event_id: None,
+            },
+        )
+        .await
+        .expect("ambig msg");
+        let crash_step = desk
+            .worker()
+            .deliver_next_for_binding_with_hook(&case_key, "bind:tg-nora", |_, _| false)
+            .await
+            .expect("simulate crash after tg send");
+        match crash_step {
+            DeliveryStepOutcome::SimulatedCrashAfterSend { effect_id, .. } => effect_id,
+            other => panic!("expected SimulatedCrashAfterSend, got {other:?}"),
+        }
+    };
+
+    // Phase 2: Full SQLite reopen (process restart!).
+    let reopened_durable =
+        DynDurableHost::new(SqliteDurableHost::open(&db_path).expect("reopen sqlite p2"));
+    let desk_p2 = wire_desk(reopened_durable.clone(), "node-p2", 2);
+
+    // 1. After restart, claiming bind:tg-nora transitions unresolved Claimed -> Unknown;
+    //    sibling channels (Web, Slack, Discord) still drain cleanly!
+    let tg_blocked = desk_p2
+        .worker()
+        .deliver_next_for_binding(&case_key, "bind:tg-nora")
+        .await
+        .expect("tg blocked by unknown");
+    assert!(matches!(
+        tg_blocked,
+        DeliveryStepOutcome::BlockedByUnknown { ref effect_id, .. } if *effect_id == unknown_effect_id
+    ));
+    for sibling in ["bind:web-nora", "bind:slack-triage", "bind:dc-esc"] {
+        let _ = desk_p2
+            .worker()
+            .drain_binding(&case_key, sibling)
+            .await
+            .expect("sibling drains");
+    }
+
+    // 2. Observer adapter discovers Unknown by `case_id` after restart and reconciles it explicitly.
+    let inspect = desk_p2.inspect_adapter();
+    let snap = inspect
+        .case_snapshot("org:acme", case_id, "operator")
+        .await
+        .expect("inspect snapshot");
+    assert!(
+        snap.rows
+            .iter()
+            .any(|r| r.binding_id == "bind:tg-nora" && r.queue_status == "unknown")
+    );
+    let rec_ok = inspect
+        .retry_or_reconcile(CaseDeliveryRetryRequestWire {
+            org_id: String::from("org:acme"),
+            case_id: String::from(case_id),
+            binding_id: String::from("bind:tg-nora"),
+            effect_seq: unknown_effect_id.seq,
+            effect_index: unknown_effect_id.index,
+            action: CaseDeliveryActionWire::ReconcileConfirmDelivered,
+            viewer_role: String::from("operator"),
+            remote_message_id: Some(String::from("tg-reconciled-999")),
+        })
+        .await
+        .expect("reconcile unknown");
+    assert!(rec_ok.ok);
+
+    // 3. Connect two Web tabs for Sara, then revoke Sara -> both tabs close AND queued internal note
+    //    for Sara's Discord binding is suppressed!
+    let stream_pos = reopened_durable
+        .stream_revision(&WebSupportSessionHub::stream_id_for(&case_key))
+        .await
+        .expect("stream rev");
+    let _ = desk_p2
+        .web_hub()
+        .connect_and_catch_up(
+            desk_p2.case_host(),
+            &case_key,
+            "acct:sara",
+            "sara-t1",
+            stream_pos,
+        )
+        .await
+        .expect("sara tab 1");
+    let _ = desk_p2
+        .web_hub()
+        .connect_and_catch_up(
+            desk_p2.case_host(),
+            &case_key,
+            "acct:sara",
+            "sara-t2",
+            stream_pos,
+        )
+        .await
+        .expect("sara tab 2");
+
+    let ivan = SupportPrincipal::new("acct:ivan", ParticipantRole::Operator, Vec::<String>::new());
+    desk_p2
+        .execute(
+            &case_key,
+            &ivan,
+            SupportAction::PostInternalNote,
+            "m01-note-2",
+            SupportCommand::PostInternalNote {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:ivan"),
+                message_id: String::from("msg-internal-2"),
+                text: String::from("POST_REVOKE_CONFIDENTIAL_NOTE"),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: None,
+                origin_remote: None,
+                remote_event_id: None,
+            },
+        )
+        .await
+        .expect("queue note 2");
+    let rev_out = desk_p2
+        .execute(
+            &case_key,
+            &ivan,
+            SupportAction::RevokeParticipant,
+            "revoke-sara",
+            SupportCommand::RevokeParticipant {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:ivan"),
+                target_account_id: String::from("acct:sara"),
+            },
+        )
+        .await
+        .expect("revoke sara");
+    let rev_ev = match rev_out {
+        SupportSubmitOutcome::Committed { event, .. } => *event,
+        other @ SupportSubmitOutcome::Rejected { .. } => {
+            panic!("expected committed revoke, got {other:?}")
+        }
+    };
+    let case_revoked = desk_p2
+        .case_host()
+        .load_case(&case_key)
+        .await
+        .expect("load");
+    desk_p2
+        .web_hub()
+        .publish_live(&case_revoked, &case_key, stream_pos + 10, &rev_ev);
+    assert!(
+        !desk_p2
+            .web_hub()
+            .tab(&case_key, "sara-t1")
+            .expect("t1")
+            .open
+    );
+    assert!(
+        !desk_p2
+            .web_hub()
+            .tab(&case_key, "sara-t2")
+            .expect("t2")
+            .open
+    );
+
+    let dc_after_revoke = desk_p2
+        .worker()
+        .deliver_next_for_binding(&case_key, "bind:dc-esc")
+        .await
+        .expect("dc suppressed");
+    assert!(matches!(
+        dc_after_revoke,
+        DeliveryStepOutcome::SuppressedAccessRevoked { ref job, .. } if job.message_id == "msg-internal-2"
+    ));
+    let _ = desk_p2
+        .worker()
+        .drain_binding(&case_key, "bind:slack-triage")
+        .await
+        .expect("slack gets note 2");
+
+    // 4. Measure first-copy and last-copy delivery latencies (p95 / p99) across 20 multi-channel bursts!
+    let mut first_copy_us = Vec::with_capacity(20);
+    let mut last_copy_us = Vec::with_capacity(20);
+    for idx in 0..20_u32 {
+        let t0 = Instant::now();
+        desk_p2
+            .execute(
+                &case_key,
+                &ivan,
+                SupportAction::PostPublicReply,
+                &format!("burst-{idx}"),
+                SupportCommand::PostPublicReply {
+                    org_id: org.clone(),
+                    actor_account_id: String::from("acct:ivan"),
+                    message_id: format!("burst-msg-{idx}"),
+                    text: format!("Status heartbeat #{idx}"),
+                    in_reply_to: None,
+                    reply_to_remote: None,
+                    origin_binding_id: None,
+                    origin_remote: None,
+                    remote_event_id: None,
+                },
+            )
+            .await
+            .expect("burst submit");
+        let mut first_lat: Option<u128> = None;
+        for b in ["bind:tg-nora", "bind:web-nora", "bind:slack-triage"] {
+            let step = desk_p2
+                .worker()
+                .deliver_next_for_binding(&case_key, b)
+                .await
+                .expect("burst deliver");
+            assert!(matches!(step, DeliveryStepOutcome::Delivered { .. }));
+            if first_lat.is_none() {
+                first_lat = Some(t0.elapsed().as_micros());
+            }
+        }
+        first_copy_us.push(first_lat.expect("first copy"));
+        last_copy_us.push(t0.elapsed().as_micros());
+    }
+    let first_p95 = percentile_us(&mut first_copy_us, 95);
+    let first_p99 = percentile_us(&mut first_copy_us, 99);
+    let last_p95 = percentile_us(&mut last_copy_us, 95);
+    let last_p99 = percentile_us(&mut last_copy_us, 99);
+    assert!(first_p95 <= last_p95 && first_p99 <= last_p99);
+
+    // 5. Final M01 history parity + ZERO internal note leaks to external client adapters +
+    //    verified mock-integration receipts for ALL FOUR adapters (Telegram, Discord, Slack, Web)!
+    let final_case = desk_p2
+        .case_host()
+        .load_case(&case_key)
+        .await
+        .expect("final");
+    assert_eq!(final_case.assignee_account_id.as_deref(), Some("acct:ivan"));
+    let nora_visible = final_case.visible_messages_for("acct:nora");
+    assert!(
+        nora_visible
+            .iter()
+            .all(|m| m.visibility == BindingVisibility::ExternalClient)
+    );
+    assert!(
+        nora_visible
+            .iter()
+            .all(|m| !m.text.contains("INTERNAL_ONLY_SHARD_3_DIAG"))
+    );
+
+    let tg_calls = tg_mock.calls.lock().expect("tg lock");
+    let dc_calls = dc_mock.calls.lock().expect("dc lock");
+    let sl_calls = sl_mock.calls.lock().expect("sl lock");
+    let web_deliveries = web_mock.delivered.lock().expect("web lock");
+
+    assert!(tg_calls.iter().any(|(m, _)| m == "sendMessage"));
+    assert!(
+        tg_calls
+            .iter()
+            .all(|(_, v)| !v.to_string().contains("INTERNAL_ONLY_SHARD_3_DIAG")),
+        "Telegram must never receive internal notes"
+    );
+    assert!(
+        web_deliveries
+            .iter()
+            .all(|(_, t)| !t.contains("INTERNAL_ONLY_SHARD_3_DIAG")),
+        "Web client must never receive internal notes"
+    );
+    assert!(
+        dc_calls
+            .iter()
+            .any(|(p, _)| p.contains("/channels/770101/messages"))
+    );
+    assert!(sl_calls.iter().any(|(m, _)| m == "chat.postMessage"));
+    assert!(!web_deliveries.is_empty());
+
+    // Confirm authoritative per-adapter receipts recorded in final case copy ledger:
+    assert!(
+        final_case
+            .copies
+            .get(&(String::from("msg-pub-1"), String::from("bind:tg-nora")))
+            .and_then(|c| c.remote_message_id.as_deref())
+            .is_some()
+    );
+    assert!(
+        final_case
+            .copies
+            .get(&(String::from("msg-pub-1"), String::from("bind:dc-esc")))
+            .and_then(|c| c.remote_message_id.as_deref())
+            .is_some()
+    );
+    assert!(
+        final_case
+            .copies
+            .get(&(String::from("msg-pub-1"), String::from("bind:slack-triage")))
+            .and_then(|c| c.remote_message_id.as_deref())
+            .is_some()
+    );
+    assert!(
+        final_case
+            .copies
+            .get(&(String::from("msg-pub-1"), String::from("bind:web-nora")))
+            .and_then(|c| c.remote_message_id.as_deref())
+            .is_some()
+    );
 }

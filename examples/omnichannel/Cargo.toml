@@ -15,7 +15,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 relega-discord = { workspace = true, features = ["gateway", "reqwest"] }
 relega-discord-client.workspace = true
 relega-i18n = { workspace = true, features = ["telegram", "discord"] }
-relega-omni = { workspace = true, features = ["all-runners"] }
+relega-omni = { workspace = true, features = ["all-runners", "inspect"] }
 relega-sqlite.workspace = true
 relega-storage.workspace = true
 relega-telegram-client = { workspace = true, features = ["std"] }
@@ -27,5 +27,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+relega-inspect.workspace = true
+relega-slack = { workspace = true, features = ["omni"] }
 tempfile.workspace = true
 tower = "0.5"

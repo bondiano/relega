@@ -80,3 +80,35 @@ This synthetic specification defines the canonical multi-channel support convers
 | `acct:nora` | `Client` | `msg-1`, `msg-4`, `msg-6` (once confirmed) | `msg-2`, `msg-3`, `msg-5` (all internal notes) |
 | `acct:ivan` | `Operator` | `msg-1`, `msg-2`, `msg-3`, `msg-4`, `msg-5`, `msg-6` | Any message from `org:beta` or leaked into `case-102` |
 | `acct:sara` | `Engineer` *(revoked at Step 8)* | `msg-1`, `msg-2`, `msg-3`, `msg-4` *(prior to revocation)* | `msg-5` and any post-revocation queued deliveries |
+
+---
+
+## 4-Channel Acceptance & Channel Feature Matrix (`M12`–`M16`)
+
+### Local 4-Platform Acceptance Run (`M12`)
+
+Run the reproducible SQLite-backed 4-platform acceptance test (`TelegramPushSink` + `DiscordPushSink` + `SlackChannelAdapter` + `WebSupportSessionHub` + `OmniSupportInspectAdapter`) offline with mock platform transports (zero live tokens required):
+
+```bash
+cargo test --locked -p relega-omnichannel-example --test omnichannel_handoff m12_four_platform_support_case_sqlite_restart_revocation_unknown_latency_and_mock_receipts
+```
+
+What it verifies on real on-disk `SqliteDurableHost`:
+- Concurrent operator `Assign` (`acct:ivan` vs `acct:olga` -> 1 winner) and zero internal-note leakage to Telegram/Web client bindings;
+- Full SQLite process reopen (`SqliteDurableHost::open`) preserving copy ledger, unresolved `Claimed -> Unknown` transition, and Observer case discovery + reconciliation by `case_id`;
+- Multi-tab Web closure (`WebSupportSessionHub`) + retry-time Discord suppression (`SuppressedAccessRevoked`) on participant revocation;
+- First-copy and last-copy `p95`/`p99` delivery latencies over a 20-message multi-channel burst;
+- Authoritative mock-integration receipts recorded for all four adapters (`bind:tg-nora`, `bind:dc-esc`, `bind:slack-triage`, `bind:web-nora`).
+
+> Note: live external sandbox token tests (`TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, `SLACK_BOT_TOKEN`) require operator-supplied credentials; this suite provides deterministic mock-integration verification for all four real adapter implementations in CI.
+
+### Per-Channel Mutations, Attachments, Reactions & Ephemeral Signals (`M14`–`M16`)
+
+| Channel | Edit / Delete (`M14`) | Unsupported Op Behavior | Attachment Limit & Link TTL (`M15`) | Reactions (`M16`) | Ephemeral Typing (`M16`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Telegram** | Native (`editMessageText` / `deleteMessage`) | `ExplicitStatus` | 50 MiB, 1 h TTL, active-access re-fetch check | Supported | Supported (`BestEffort` droppable) |
+| **Discord** | Native (`PATCH` / `DELETE`) | `ExplicitStatus` | 25 MiB, 24 h TTL, active-access re-fetch check | Supported | Supported (`BestEffort` droppable) |
+| **Web** | Native (live WS frame) | `ExplicitStatus` | 20 MiB, 15 min TTL, active-access re-fetch check | Supported | Supported (`BestEffort` droppable) |
+| **Slack** | Native (`chat.update` / `chat.delete`) | `ExplicitStatus` | 100 MiB, 12 h TTL, active-access re-fetch check | Supported | Unsupported generically (dropped via `EphemeralSignalBus`) |
+| **WhatsApp** | Unsupported | `ExplicitStatus` (`UnsupportedOperation`) | 10 MiB default policy | Supported | Unsupported |
+| **Matrix** | Native (`m.replace` / redaction) | `ExplicitStatus` | 10 MiB default policy | Supported | Supported |

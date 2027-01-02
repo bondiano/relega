@@ -2,14 +2,17 @@
 //! or `use relega::omni::prelude::*`).
 
 pub use crate::{
-    AccountRecord, BgDialogCommand, BgDialogOp, BgDialogResult, BgManager, BgUpdateMode,
-    BindingVisibility, CaseMessage, CaseParticipant, CaseStatus, ChannelCapabilities, ChannelId,
-    ChannelOptionExt, ChannelOptions, ChannelPeer, ChannelUserId, ChatBinding, ConversationCase,
-    ConversationDirectory, ConversationModelError, CopySyncStatus, DeliveryJob,
+    AccountRecord, AttachmentDeliveryReport, AttachmentPolicy, AttachmentValidation,
+    BgDialogCommand, BgDialogOp, BgDialogResult, BgManager, BgUpdateMode, BindingVisibility,
+    CaseAttachmentRef, CaseMessage, CaseParticipant, CaseStatus, ChannelCapabilities, ChannelId,
+    ChannelMutationSupport, ChannelOptionExt, ChannelOptions, ChannelPeer, ChannelUserId,
+    ChatBinding, ConversationCase, ConversationDirectory, ConversationModelError, CopySyncStatus,
+    DefaultSupportAuthPolicy, DefaultSupportRoutePolicy, DeliveryJob, DeliveryJobKind,
     DeliveryStepOutcome, DialogActionOutcome, DialogFormOutcome, DialogSessionState,
-    DiscordOptions, DiscordThreadBinding, DiscordThreadRouter, FileIdCache, FileIdCacheKey,
-    FormCapability, FormValidationError, Grant, IdentityLinker, IntegrationId, InvalidChannelId,
-    LinkError, LinkToken, MediaCacheKey, MessageCopy, OmniActor, OmniAttachment,
+    DiscordOptions, DiscordThreadBinding, DiscordThreadRouter, EphemeralSignal, EphemeralSignalBus,
+    EphemeralSignalKind, FileIdCache, FileIdCacheKey, FormCapability, FormValidationError, Grant,
+    IdentityLinker, IntegrationId, InvalidChannelId, LinkError, LinkToken,
+    LinkedAccountMigrationReport, MediaCacheKey, MessageCopy, OmniActor, OmniAttachment,
     OmniAttachmentKind, OmniBot, OmniButton, OmniButtonRow, OmniButtonStyle, OmniChannel,
     OmniChannelAdapter, OmniCommand, OmniCommandError, OmniCommandSpec, OmniCommands, OmniCtx,
     OmniDialog, OmniDialogAction, OmniDialogStep, OmniError, OmniEvent, OmniForm, OmniFormField,
@@ -19,11 +22,12 @@ pub use crate::{
     OmniTurnResult, OmniTurnUpdate, OmniView, OrganizationId, ParticipantAccess, ParticipantRole,
     Provides, PushCopyReceipt, PushDeliveryStatus, PushReport, PushTarget, ReconcileDeliveryAction,
     RemoteCopyLink, RemoteLookupKey, RemoteMessageRef, Res, SessionSharePolicy,
-    StreamingCapability, SupportCase, SupportCaseHost, SupportCommand, SupportDeliveryMeta,
-    SupportDeliveryWorker, SupportEvent, SupportHostError, SupportRejection, SupportSubmitOutcome,
-    TelegramOptions, ThreadKey, TurnScope, WebCaseFrame, WebHistoryPoll, WebOptions,
-    WebSupportSessionHub, WebTabSession, adapt_screen_to_capabilities, link_command_spec,
-    omni_dialog,
+    StreamingCapability, SupportAction, SupportAuthPolicy, SupportCase, SupportCaseHost,
+    SupportCommand, SupportDeliveryMeta, SupportDeliveryWorker, SupportDesk, SupportDeskError,
+    SupportEvent, SupportHostError, SupportPrincipal, SupportRejection, SupportRoutePolicy,
+    SupportSubmitOutcome, TelegramOptions, ThreadKey, TurnScope, UnsupportedOpBehavior,
+    WebCaseFrame, WebHistoryPoll, WebOptions, WebSupportSessionHub, WebTabSession,
+    adapt_screen_to_capabilities, link_command_spec, omni_dialog,
 };
 
 #[cfg(feature = "web-axum")]

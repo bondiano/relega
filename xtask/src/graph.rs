@@ -1437,7 +1437,10 @@ fn permitted_example(from: &str, to: &str, kind: &str, optional: bool) -> Option
                     | "serde_json"
                     | "tokio"
                     | "tracing"
-            ) | ("dev", "pretty_assertions" | "tempfile" | "tower")
+            ) | (
+                "dev",
+                "pretty_assertions" | "relega-inspect" | "relega-slack" | "tempfile" | "tower"
+            )
         )),
         "relega-webhook-example" => Some(matches!(
             (kind, to),

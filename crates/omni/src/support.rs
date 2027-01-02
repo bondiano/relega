@@ -18,12 +18,12 @@
 //!   event replays, and surfaces crash-between-send-and-ID-write as `Unknown` requiring
 //!   reconciliation rather than blind resend.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use relega_core::domain::Aggregate;
-use relega_core::messaging::{AckStatus, DeliveryPolicy};
+use relega_core::messaging::{AckStatus, DeliveryPolicy, Operation};
 use relega_storage::{
     AdmitOutcome, AdmitRequest, DurableEffectId, DurableError, DurableHost as _, DynDurableHost,
     EffectStatus, FactSpec, OutboxRecord, OutboxSpec, ReconcileAction, TurnCommit, TurnCommitKind,
@@ -31,6 +31,10 @@ use relega_storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
+
+use crate::adapter::{
+    AttachmentPolicy, AttachmentValidation, ChannelMutationSupport, UnsupportedOpBehavior,
+};
 
 use crate::channel::{
     BindingVisibility, CaseParticipant, ChannelId, ChannelPeer, ChannelUserId, ChatBinding,
@@ -111,6 +115,53 @@ pub enum CaseStatus {
     Closed,
 }
 
+/// Metadata for an attachment associated with a [`CaseMessage`] (`M15`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseAttachmentRef {
+    /// Stable attachment identifier unique within the message.
+    pub attachment_id: String,
+    /// Human-readable file name (e.g. `"invoice.pdf"`).
+    pub filename: String,
+    /// MIME type string (e.g. `"application/pdf"`, `"image/png"`).
+    pub mime_type: String,
+    /// Attachment payload size in bytes.
+    pub size_bytes: u64,
+    /// Timestamp in epoch milliseconds when the attachment link/token was created.
+    pub created_at_ms: u64,
+    /// Logical file key or URL stored in `FileIdCache` / object store.
+    pub source_ref: String,
+}
+
+/// Outbound operation kind for a persisted [`DeliveryJob`] (`M14`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryJobKind {
+    /// Deliver a newly posted message.
+    #[default]
+    Create,
+    /// Propagate a monotonic versioned message edit.
+    Edit,
+    /// Propagate a message deletion.
+    Delete,
+}
+
+/// Outcome recorded for one attachment evaluated during delivery (`M15`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDeliveryReport {
+    /// Canonical message ID owning the attachment.
+    pub message_id: String,
+    /// Destination binding ID.
+    pub binding_id: String,
+    /// Destination channel.
+    pub channel: ChannelId,
+    /// Attachment identifier.
+    pub attachment_id: String,
+    /// Validation outcome (`Allowed`, `RejectedSizeLimit`, `RejectedMimeType`, `Expired`, `AccessRevoked`).
+    pub validation: AttachmentValidation,
+    /// True when accompanying message text was still delivered despite attachment rejection.
+    pub text_delivered: bool,
+}
+
 /// Canonical committed message entry inside a [`SupportCase`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseMessage {
@@ -135,9 +186,12 @@ pub struct CaseMessage {
     /// Optional authoritative remote message coordinates where this message originated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_remote: Option<RemoteMessageRef>,
-    /// Soft-delete flag reserved for versioned delete semantics.
+    /// Soft-delete flag enforcing non-resurrection on late edits (`M14`).
     #[serde(default)]
     pub deleted: bool,
+    /// Optional attachments linked to this message (`M15`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<CaseAttachmentRef>,
 }
 
 /// Pure, serializable support conversation aggregate implementing [`Aggregate`].
@@ -185,6 +239,9 @@ pub struct SupportCase {
     /// Inbound remote event IDs already applied, persisted for post-restart replay detection.
     #[serde(default)]
     pub seen_remote_events: BTreeSet<(IntegrationId, String)>,
+    /// Active emoji reactions keyed by `(message_id, emoji)` -> set of reacting account IDs (`M16`).
+    #[serde(default, with = "btreemap_entries")]
+    pub reactions: BTreeMap<(String, String), BTreeSet<String>>,
 }
 
 impl SupportCase {
@@ -323,10 +380,26 @@ impl SupportCase {
     /// Build deterministic outbound [`DeliveryJob`]s for `message` against this post-event state.
     #[must_use]
     pub fn build_delivery_jobs_for(&self, message: &CaseMessage) -> Vec<DeliveryJob> {
+        self.build_delivery_jobs_with_kind(message, DeliveryJobKind::Create)
+    }
+
+    /// Build deterministic outbound [`DeliveryJob`]s of `kind` (`Create`, `Edit`, `Delete`)
+    /// for `message` against this post-event state.
+    #[must_use]
+    pub fn build_delivery_jobs_with_kind(
+        &self,
+        message: &CaseMessage,
+        kind: DeliveryJobKind,
+    ) -> Vec<DeliveryJob> {
         let Some(org_id) = &self.org_id else {
             return Vec::new();
         };
-        self.eligible_bindings_for(message.visibility, message.origin_binding_id.as_deref())
+        let origin_filter = if kind == DeliveryJobKind::Create {
+            message.origin_binding_id.as_deref()
+        } else {
+            None
+        };
+        self.eligible_bindings_for(message.visibility, origin_filter)
             .into_iter()
             .map(|binding| {
                 let reply_to_remote = message
@@ -353,6 +426,12 @@ impl SupportCase {
                     conversation_id: binding.thread.conversation_id.clone(),
                     thread_id: binding.thread.thread_id.clone(),
                     owner_account_id: binding.owner_account_id.clone(),
+                    kind,
+                    attachments: if kind == DeliveryJobKind::Create {
+                        message.attachments.clone()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect()
@@ -478,6 +557,7 @@ impl SupportCase {
                 origin_binding_id: origin_binding_id.map(str::to_owned),
                 origin_remote: origin_remote.cloned(),
                 deleted: false,
+                attachments: Vec::new(),
             },
             case_version: next_version,
             remote_event_key,
@@ -615,6 +695,71 @@ pub enum SupportCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_thread_id: Option<String>,
     },
+    /// Edit a message monotonically (`M14`): rejects stale versions, deleted messages, and
+    /// any attempt to widen `InternalStaff` visibility to `ExternalClient`.
+    EditMessage {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Acting participant account ID (must be message author or active Operator/System).
+        actor_account_id: String,
+        /// Canonical message ID being edited.
+        message_id: String,
+        /// Expected current `CaseMessage::version` (prevents stale text resurrection).
+        expected_version: u64,
+        /// Replacement text body (non-empty).
+        new_text: String,
+        /// Optional requested visibility (widening `InternalStaff` -> `ExternalClient` is forbidden).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_visibility: Option<BindingVisibility>,
+    },
+    /// Soft-delete a message monotonically (`M14`): late edits cannot resurrect deleted messages.
+    DeleteMessage {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Acting participant account ID (must be message author or active Operator/System).
+        actor_account_id: String,
+        /// Canonical message ID being deleted.
+        message_id: String,
+        /// Expected current `CaseMessage::version`.
+        expected_version: u64,
+    },
+    /// Post a message together with explicit [`CaseAttachmentRef`] metadata (`M15`).
+    PostMessageWithAttachments {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Author account ID.
+        actor_account_id: String,
+        /// Canonical message ID unique within the case.
+        message_id: String,
+        /// Message body text (delivered independently even if attachments fail policy checks).
+        text: String,
+        /// Audience visibility (`ExternalClient` or `InternalStaff`).
+        visibility: BindingVisibility,
+        /// Attached file references evaluated per destination channel policy.
+        attachments: Vec<CaseAttachmentRef>,
+        /// Optional originating binding ID (excluded from fan-out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_binding_id: Option<String>,
+    },
+    /// Add or remove an emoji reaction on a case message with echo/replay suppression (`M16`).
+    ToggleReaction {
+        /// Owning organization boundary.
+        org_id: OrganizationId,
+        /// Reacting participant account ID.
+        actor_account_id: String,
+        /// Target canonical message ID.
+        message_id: String,
+        /// Emoji token (e.g. `"👍"`, `"eyes"`).
+        emoji: String,
+        /// `true` to add reaction, `false` to remove it.
+        added: bool,
+        /// Optional integration ID + remote event ID for echo/replay suppression.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integration_id: Option<IntegrationId>,
+        /// Optional platform event ID preventing reaction echo loops.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_event_id: Option<String>,
+    },
 }
 
 /// Immutable fact emitted by [`SupportCase::decide`] and replayed by [`SupportCase::evolve`].
@@ -685,6 +830,42 @@ pub enum SupportEvent {
         channel: ChannelId,
         /// Destination conversation ID.
         conversation_id: String,
+    },
+    /// Message text edited monotonically (`M14`).
+    MessageEdited {
+        /// Canonical message ID.
+        message_id: String,
+        /// Resulting strictly incremented message version.
+        new_version: u64,
+        /// Updated message text.
+        new_text: String,
+        /// Resulting case version.
+        case_version: u64,
+    },
+    /// Message deleted monotonically (`M14`).
+    MessageDeleted {
+        /// Canonical message ID.
+        message_id: String,
+        /// Resulting strictly incremented message version.
+        new_version: u64,
+        /// Resulting case version.
+        case_version: u64,
+    },
+    /// Emoji reaction added or removed (`M16`).
+    ReactionToggled {
+        /// Target canonical message ID.
+        message_id: String,
+        /// Reacting participant account ID.
+        actor_account_id: String,
+        /// Emoji token.
+        emoji: String,
+        /// `true` when added, `false` when removed.
+        added: bool,
+        /// Resulting case version.
+        case_version: u64,
+        /// Optional `(integration_id, remote_event_id)` persisted for echo suppression.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_event_key: Option<(IntegrationId, String)>,
     },
 }
 
@@ -779,6 +960,44 @@ pub enum SupportRejection {
     UnknownBinding {
         /// Missing binding ID.
         binding_id: String,
+    },
+    /// Referenced message does not exist on this case.
+    #[error("message `{message_id}` not found")]
+    MessageNotFound {
+        /// Missing message ID.
+        message_id: String,
+    },
+    /// Message was already deleted and cannot be edited or resurrected (`M14`).
+    #[error("message `{message_id}` has been deleted")]
+    MessageDeleted {
+        /// Deleted message ID.
+        message_id: String,
+    },
+    /// Stale message version supplied for edit/delete (`M14`).
+    #[error("stale message version for `{message_id}`: expected {expected}, current {current}")]
+    StaleMessageVersion {
+        /// Message ID.
+        message_id: String,
+        /// Version supplied by caller.
+        expected: u64,
+        /// Current committed message version.
+        current: u64,
+    },
+    /// Attempted to widen message visibility from `InternalStaff` to `ExternalClient` (`M14`).
+    #[error(
+        "widening message `{message_id}` visibility from internal_staff to external_client is forbidden"
+    )]
+    AudienceWideningForbidden {
+        /// Message ID.
+        message_id: String,
+    },
+    /// Reaction toggle matches current state (echo or duplicate toggle, `M16`).
+    #[error("reaction `{emoji}` on `{message_id}` is already in the requested state")]
+    ReactionNoOp {
+        /// Message ID.
+        message_id: String,
+        /// Emoji token.
+        emoji: String,
     },
 }
 
@@ -1012,6 +1231,196 @@ impl Aggregate for SupportCase {
                     conversation_id: binding.thread.conversation_id.clone(),
                 })
             }
+            SupportCommand::EditMessage {
+                org_id,
+                actor_account_id,
+                message_id,
+                expected_version,
+                new_text,
+                requested_visibility,
+            } => {
+                self.require_org(org_id)?;
+                let actor = self.require_active_participant(actor_account_id)?;
+                if self.status == CaseStatus::Closed {
+                    return Err(SupportRejection::CaseClosed);
+                }
+                if new_text.trim().is_empty() {
+                    return Err(SupportRejection::EmptyMessage);
+                }
+                let Some(msg) = self.messages.iter().find(|m| m.message_id == *message_id) else {
+                    return Err(SupportRejection::MessageNotFound {
+                        message_id: message_id.clone(),
+                    });
+                };
+                if msg.deleted {
+                    return Err(SupportRejection::MessageDeleted {
+                        message_id: message_id.clone(),
+                    });
+                }
+                if *expected_version != msg.version {
+                    return Err(SupportRejection::StaleMessageVersion {
+                        message_id: message_id.clone(),
+                        expected: *expected_version,
+                        current: msg.version,
+                    });
+                }
+                if *requested_visibility == Some(BindingVisibility::ExternalClient)
+                    && msg.visibility == BindingVisibility::InternalStaff
+                {
+                    return Err(SupportRejection::AudienceWideningForbidden {
+                        message_id: message_id.clone(),
+                    });
+                }
+                let allowed = msg.author_account_id == *actor_account_id
+                    || matches!(
+                        actor.role,
+                        ParticipantRole::Operator | ParticipantRole::System
+                    );
+                if !allowed {
+                    return Err(SupportRejection::ForbiddenRole {
+                        account_id: actor_account_id.clone(),
+                        role: actor.role,
+                        action: String::from("edit_message"),
+                    });
+                }
+                Ok(SupportEvent::MessageEdited {
+                    message_id: message_id.clone(),
+                    new_version: msg.version.saturating_add(1),
+                    new_text: new_text.clone(),
+                    case_version: self.version.saturating_add(1),
+                })
+            }
+            SupportCommand::DeleteMessage {
+                org_id,
+                actor_account_id,
+                message_id,
+                expected_version,
+            } => {
+                self.require_org(org_id)?;
+                let actor = self.require_active_participant(actor_account_id)?;
+                if self.status == CaseStatus::Closed {
+                    return Err(SupportRejection::CaseClosed);
+                }
+                let Some(msg) = self.messages.iter().find(|m| m.message_id == *message_id) else {
+                    return Err(SupportRejection::MessageNotFound {
+                        message_id: message_id.clone(),
+                    });
+                };
+                if msg.deleted {
+                    return Err(SupportRejection::MessageDeleted {
+                        message_id: message_id.clone(),
+                    });
+                }
+                if *expected_version != msg.version {
+                    return Err(SupportRejection::StaleMessageVersion {
+                        message_id: message_id.clone(),
+                        expected: *expected_version,
+                        current: msg.version,
+                    });
+                }
+                let allowed = msg.author_account_id == *actor_account_id
+                    || matches!(
+                        actor.role,
+                        ParticipantRole::Operator | ParticipantRole::System
+                    );
+                if !allowed {
+                    return Err(SupportRejection::ForbiddenRole {
+                        account_id: actor_account_id.clone(),
+                        role: actor.role,
+                        action: String::from("delete_message"),
+                    });
+                }
+                Ok(SupportEvent::MessageDeleted {
+                    message_id: message_id.clone(),
+                    new_version: msg.version.saturating_add(1),
+                    case_version: self.version.saturating_add(1),
+                })
+            }
+            SupportCommand::PostMessageWithAttachments {
+                org_id,
+                actor_account_id,
+                message_id,
+                text,
+                visibility,
+                attachments,
+                origin_binding_id,
+            } => {
+                let mut ev = self.decide_message(
+                    org_id,
+                    actor_account_id,
+                    message_id,
+                    text,
+                    *visibility,
+                    None,
+                    None,
+                    origin_binding_id.as_deref(),
+                    None,
+                    None,
+                )?;
+                if let SupportEvent::MessageRecorded {
+                    ref mut message, ..
+                } = ev
+                {
+                    message.attachments.clone_from(attachments);
+                }
+                Ok(ev)
+            }
+            SupportCommand::ToggleReaction {
+                org_id,
+                actor_account_id,
+                message_id,
+                emoji,
+                added,
+                integration_id,
+                remote_event_id,
+            } => {
+                self.require_org(org_id)?;
+                let actor = self.require_active_participant(actor_account_id)?;
+                if self.status == CaseStatus::Closed {
+                    return Err(SupportRejection::CaseClosed);
+                }
+                if let (Some(int_id), Some(ev_id)) = (integration_id, remote_event_id)
+                    && self.has_seen_remote_event(int_id, ev_id)
+                {
+                    return Err(SupportRejection::DuplicateRemoteEvent {
+                        integration_id: int_id.to_string(),
+                        remote_event_id: ev_id.clone(),
+                    });
+                }
+                let Some(msg) = self.messages.iter().find(|m| m.message_id == *message_id) else {
+                    return Err(SupportRejection::MessageNotFound {
+                        message_id: message_id.clone(),
+                    });
+                };
+                if msg.visibility == BindingVisibility::InternalStaff
+                    && !actor.role.can_view_internal_notes()
+                {
+                    return Err(SupportRejection::ForbiddenRole {
+                        account_id: actor_account_id.clone(),
+                        role: actor.role,
+                        action: String::from("toggle_reaction"),
+                    });
+                }
+                let already_present = self
+                    .reactions
+                    .get(&(message_id.clone(), emoji.clone()))
+                    .is_some_and(|set| set.contains(actor_account_id));
+                if *added == already_present {
+                    return Err(SupportRejection::ReactionNoOp {
+                        message_id: message_id.clone(),
+                        emoji: emoji.clone(),
+                    });
+                }
+                let remote_event_key = integration_id.clone().zip(remote_event_id.clone());
+                Ok(SupportEvent::ReactionToggled {
+                    message_id: message_id.clone(),
+                    actor_account_id: actor_account_id.clone(),
+                    emoji: emoji.clone(),
+                    added: *added,
+                    case_version: self.version.saturating_add(1),
+                    remote_event_key,
+                })
+            }
         }
     }
 
@@ -1175,6 +1584,59 @@ impl Aggregate for SupportCase {
                     copy.clone(),
                 );
             }
+            SupportEvent::MessageEdited {
+                message_id,
+                new_version,
+                new_text,
+                case_version,
+            } => {
+                next.version = *case_version;
+                if let Some(msg) = next
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.message_id == *message_id)
+                {
+                    msg.version = *new_version;
+                    msg.text.clone_from(new_text);
+                }
+            }
+            SupportEvent::MessageDeleted {
+                message_id,
+                new_version,
+                case_version,
+            } => {
+                next.version = *case_version;
+                if let Some(msg) = next
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.message_id == *message_id)
+                {
+                    msg.version = *new_version;
+                    msg.deleted = true;
+                }
+            }
+            SupportEvent::ReactionToggled {
+                message_id,
+                actor_account_id,
+                emoji,
+                added,
+                case_version,
+                remote_event_key,
+            } => {
+                next.version = *case_version;
+                if let Some(ev_key) = remote_event_key {
+                    next.seen_remote_events.insert(ev_key.clone());
+                }
+                let entry = next
+                    .reactions
+                    .entry((message_id.clone(), emoji.clone()))
+                    .or_default();
+                if *added {
+                    entry.insert(actor_account_id.clone());
+                } else {
+                    entry.remove(actor_account_id);
+                }
+            }
         }
         next
     }
@@ -1220,6 +1682,12 @@ pub struct DeliveryJob {
     /// Optional participant account owning this binding (re-checked before delivery/retry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_account_id: Option<String>,
+    /// Delivery operation kind (`Create`, `Edit`, `Delete`; defaults to `Create` for wire compat).
+    #[serde(default)]
+    pub kind: DeliveryJobKind,
+    /// Optional attachments evaluated per-channel independently of text delivery (`M15`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<CaseAttachmentRef>,
 }
 
 /// Portable support-delivery metadata attached to [`ChannelOptions`] extensions so adapters
@@ -1518,16 +1986,32 @@ impl SupportCaseHost {
                 Ok(event) => {
                     let next_state = state.evolve(&event);
                     let jobs = match &event {
-                        SupportEvent::MessageRecorded { message, .. } => {
-                            next_state.build_delivery_jobs_for(message)
-                        }
+                        SupportEvent::MessageRecorded { message, .. } => next_state
+                            .build_delivery_jobs_with_kind(message, DeliveryJobKind::Create),
+                        SupportEvent::MessageEdited { message_id, .. } => next_state
+                            .messages
+                            .iter()
+                            .find(|m| m.message_id == *message_id)
+                            .map(|m| {
+                                next_state.build_delivery_jobs_with_kind(m, DeliveryJobKind::Edit)
+                            })
+                            .unwrap_or_default(),
+                        SupportEvent::MessageDeleted { message_id, .. } => next_state
+                            .messages
+                            .iter()
+                            .find(|m| m.message_id == *message_id)
+                            .map(|m| {
+                                next_state.build_delivery_jobs_with_kind(m, DeliveryJobKind::Delete)
+                            })
+                            .unwrap_or_default(),
                         SupportEvent::CaseOpened { .. }
                         | SupportEvent::ParticipantUpserted { .. }
                         | SupportEvent::BindingAttached { .. }
                         | SupportEvent::OperatorAssigned { .. }
                         | SupportEvent::ParticipantRevoked { .. }
                         | SupportEvent::CaseClosed { .. }
-                        | SupportEvent::CopyOutcomeRecorded { .. } => Vec::new(),
+                        | SupportEvent::CopyOutcomeRecorded { .. }
+                        | SupportEvent::ReactionToggled { .. } => Vec::new(),
                     };
                     let mut effects = Vec::with_capacity(jobs.len());
                     for job in &jobs {
@@ -1662,6 +2146,19 @@ pub enum DeliveryStepOutcome {
         /// Observed sink response before the simulated crash.
         unsaved_status: PushDeliveryStatus,
     },
+    /// Destination channel does not natively support this mutation (`Edit` / `Delete`, `M14`).
+    UnsupportedOperation {
+        /// Permanent effect ID.
+        effect_id: DurableEffectId,
+        /// Skipped mutation job.
+        job: DeliveryJob,
+        /// Mutation kind that the platform does not support.
+        operation: DeliveryJobKind,
+        /// Declared fallback behavior from [`ChannelMutationSupport`].
+        behavior: UnsupportedOpBehavior,
+        /// Human-readable reason explaining the platform limitation.
+        reason: String,
+    },
 }
 
 /// Operator reconciliation decision for a blocked `Unknown` delivery effect.
@@ -1690,6 +2187,9 @@ pub struct SupportDeliveryWorker {
     case_host: SupportCaseHost,
     integration_sinks: IntegrationSinkMap,
     channel_sinks: ChannelSinkMap,
+    attachment_policies: Arc<RwLock<BTreeMap<ChannelId, AttachmentPolicy>>>,
+    attachment_reports: Arc<RwLock<Vec<AttachmentDeliveryReport>>>,
+    attachment_clock_ms: Arc<RwLock<Option<u64>>>,
     retry_backoff: Duration,
     max_attempts: u32,
     claim_locks: Arc<KeyMutex>,
@@ -1703,10 +2203,88 @@ impl SupportDeliveryWorker {
             case_host,
             integration_sinks: Arc::new(RwLock::new(BTreeMap::new())),
             channel_sinks: Arc::new(RwLock::new(BTreeMap::new())),
+            attachment_policies: Arc::new(RwLock::new(BTreeMap::new())),
+            attachment_reports: Arc::new(RwLock::new(Vec::new())),
+            attachment_clock_ms: Arc::new(RwLock::new(None)),
             retry_backoff: Duration::from_millis(50),
             max_attempts: 3,
             claim_locks: Arc::new(KeyMutex::new()),
         }
+    }
+
+    /// Override the per-channel [`AttachmentPolicy`] used during delivery and re-fetch (`M15`).
+    pub fn set_attachment_policy(&self, channel: ChannelId, policy: AttachmentPolicy) {
+        self.attachment_policies
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(channel, policy);
+    }
+
+    /// Set a deterministic clock override in milliseconds for attachment TTL validation (`M15`).
+    pub fn set_attachment_clock_ms(&self, now_ms: Option<u64>) {
+        *self
+            .attachment_clock_ms
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = now_ms;
+    }
+
+    /// Inspect all per-attachment validation/delivery reports recorded by this worker (`M15`).
+    #[must_use]
+    pub fn attachment_reports(&self) -> Vec<AttachmentDeliveryReport> {
+        self.attachment_reports
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Validate whether `account_id` may re-fetch `attachment` on `channel` at `now_ms`,
+    /// enforcing active case membership, revocation cutoffs, TTL expiry, size, and MIME (`M15`).
+    pub async fn validate_attachment_refetch(
+        &self,
+        case_key: &OmniKey,
+        account_id: &str,
+        message_id: &str,
+        attachment: &CaseAttachmentRef,
+        channel: &ChannelId,
+        now_ms: u64,
+    ) -> Result<AttachmentValidation, SupportHostError> {
+        let case = self.case_host.load_case(case_key).await?;
+        let has_active_access = case.participants.get(account_id).is_some_and(|p| {
+            if p.access != ParticipantAccess::Active {
+                return false;
+            }
+            case.messages
+                .iter()
+                .find(|m| m.message_id == message_id)
+                .is_some_and(|m| {
+                    m.visibility == BindingVisibility::ExternalClient
+                        || p.role.can_view_internal_notes()
+                })
+        });
+        let policy = self.resolve_attachment_policy(channel);
+        Ok(policy.validate(
+            attachment.size_bytes,
+            &attachment.mime_type,
+            attachment.created_at_ms,
+            now_ms,
+            has_active_access,
+        ))
+    }
+
+    fn resolve_attachment_policy(&self, channel: &ChannelId) -> AttachmentPolicy {
+        self.attachment_policies
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(channel)
+            .cloned()
+            .unwrap_or_else(|| AttachmentPolicy::for_channel(channel))
+    }
+
+    fn current_attachment_now_ms(&self, fallback_ms: u64) -> u64 {
+        self.attachment_clock_ms
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(fallback_ms)
     }
 
     /// Override retry backoff and attempt limit for retryable failures.
@@ -1983,6 +2561,76 @@ impl SupportDeliveryWorker {
             });
         }
 
+        // M14: surface explicit status when a destination channel lacks native edit or delete.
+        let mutation_caps = ChannelMutationSupport::for_channel(&job.channel);
+        if (job.kind == DeliveryJobKind::Edit && !mutation_caps.supports_edit)
+            || (job.kind == DeliveryJobKind::Delete && !mutation_caps.supports_delete)
+        {
+            let behavior = if job.kind == DeliveryJobKind::Edit {
+                mutation_caps.unsupported_edit_behavior
+            } else {
+                mutation_caps.unsupported_delete_behavior
+            };
+            let op_name = if job.kind == DeliveryJobKind::Edit {
+                "edit"
+            } else {
+                "delete"
+            };
+            let reason = format!(
+                "unsupported_operation:{op_name} on channel `{}` ({})",
+                job.channel, mutation_caps.notes
+            );
+            let _ = durable
+                .mark_effect_retry_or_fail(&record.id, &owner_id, owner_epoch, &reason, None, 1)
+                .await?;
+            self.record_copy_outcome(
+                case_key,
+                &job,
+                CopySyncStatus::Failed,
+                None,
+                None,
+                "unsupported",
+            )
+            .await?;
+            return Ok(DeliveryStepOutcome::UnsupportedOperation {
+                effect_id: record.id,
+                operation: job.kind,
+                job,
+                behavior,
+                reason,
+            });
+        }
+
+        // M15: evaluate attachments per destination channel policy independently of text;
+        // invalid/oversized/expired attachments are reported explicitly without dropping text!
+        let mut pending_attachment_reports = Vec::new();
+        if !job.attachments.is_empty() {
+            let policy = self.resolve_attachment_policy(&job.channel);
+            let mut valid_attachments = Vec::new();
+            for att in &job.attachments {
+                let eval_now = self.current_attachment_now_ms(att.created_at_ms);
+                let validation = policy.validate(
+                    att.size_bytes,
+                    &att.mime_type,
+                    att.created_at_ms,
+                    eval_now,
+                    true,
+                );
+                if validation == AttachmentValidation::Allowed {
+                    valid_attachments.push(att.clone());
+                }
+                pending_attachment_reports.push(AttachmentDeliveryReport {
+                    message_id: job.message_id.clone(),
+                    binding_id: job.binding_id.clone(),
+                    channel: job.channel.clone(),
+                    attachment_id: att.attachment_id.clone(),
+                    validation,
+                    text_delivered: false,
+                });
+            }
+            job.attachments = valid_attachments;
+        }
+
         if job.reply_to_remote_message_id.is_none()
             && let Some(parent_id) = job.in_reply_to_message_id.as_deref()
         {
@@ -2024,6 +2672,15 @@ impl SupportDeliveryWorker {
                 remote_message_id,
                 remote_thread_id,
             } => {
+                if !pending_attachment_reports.is_empty() {
+                    for rep in &mut pending_attachment_reports {
+                        rep.text_delivered = true;
+                    }
+                    self.attachment_reports
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(pending_attachment_reports);
+                }
                 durable
                     .mark_effect_delivered(&record.id, &owner_id, owner_epoch)
                     .await?;
@@ -2434,7 +3091,7 @@ impl WebSupportSessionHub {
                 for raw in raw_events {
                     next_cursor = next_cursor.max(raw.position);
                     let ev: SupportEvent = serde_json::from_slice(&raw.payload)?;
-                    if event_visible_to_role(&ev, participant.role) {
+                    if event_visible_to_role(&case, &ev, participant.role) {
                         frames.push(WebCaseFrame {
                             cursor: raw.position,
                             event: ev,
@@ -2499,7 +3156,7 @@ impl WebSupportSessionHub {
                 continue;
             }
             tab.last_cursor = cursor;
-            if event_visible_to_role(event, part.role) {
+            if event_visible_to_role(case, event, part.role) {
                 tab.delivered.push(WebCaseFrame {
                     cursor,
                     event: event.clone(),
@@ -2534,11 +3191,23 @@ impl WebSupportSessionHub {
     }
 }
 
-fn event_visible_to_role(event: &SupportEvent, role: ParticipantRole) -> bool {
+fn event_visible_to_role(case: &SupportCase, event: &SupportEvent, role: ParticipantRole) -> bool {
     match event {
         SupportEvent::MessageRecorded { message, .. } => {
             message.visibility == BindingVisibility::ExternalClient
                 || role.can_view_internal_notes()
+        }
+        SupportEvent::MessageEdited { message_id, .. }
+        | SupportEvent::MessageDeleted { message_id, .. }
+        | SupportEvent::ReactionToggled { message_id, .. } => {
+            if role.can_view_internal_notes() {
+                true
+            } else {
+                case.messages
+                    .iter()
+                    .find(|m| m.message_id == *message_id)
+                    .is_some_and(|m| m.visibility == BindingVisibility::ExternalClient)
+            }
         }
         SupportEvent::CaseOpened { .. }
         | SupportEvent::OperatorAssigned { .. }
@@ -2695,5 +3364,127 @@ impl DiscordThreadRouter {
         };
         let outcome = case_host.submit(&case_key, &cmd_id, cmd).await?;
         Ok(Some(outcome))
+    }
+}
+
+// ============================================================================
+// M16: Ephemeral Best-Effort Typing & Presence Signals (Strictly Separated
+// from Durable Message History)
+// ============================================================================
+
+/// Ephemeral presence/typing indicator kind (`M16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EphemeralSignalKind {
+    /// Participant started typing in a case conversation.
+    Typing,
+    /// Participant became online/active in the conversation.
+    PresenceOnline,
+    /// Participant became idle/away.
+    PresenceAway,
+}
+
+/// Ephemeral, coalescible, droppable signal (`DeliveryPolicy::BestEffort`, `Operation::Signal`)
+/// strictly separated from durable [`SupportCase`] history (`M16`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralSignal {
+    /// Target organization ID.
+    pub org_id: OrganizationId,
+    /// Target case ID.
+    pub case_id: String,
+    /// Acting participant account ID.
+    pub actor_account_id: String,
+    /// Originating channel.
+    pub channel: ChannelId,
+    /// Indicator kind (`Typing`, `PresenceOnline`, `PresenceAway`).
+    pub kind: EphemeralSignalKind,
+    /// Timestamp in epoch milliseconds.
+    pub timestamp_ms: u64,
+}
+
+impl EphemeralSignal {
+    /// Explicit messaging contract delivery policy (`DeliveryPolicy::BestEffort`).
+    #[must_use]
+    pub const fn delivery_policy(&self) -> DeliveryPolicy {
+        DeliveryPolicy::BestEffort
+    }
+
+    /// Explicit messaging contract operation class (`Operation::Signal`).
+    #[must_use]
+    pub const fn operation(&self) -> Operation {
+        Operation::Signal
+    }
+}
+
+#[derive(Default)]
+struct SignalBusInner {
+    queue: VecDeque<EphemeralSignal>,
+    dropped_under_load: u64,
+    delivered_total: u64,
+}
+
+/// Bounded in-memory bus for [`EphemeralSignal`]s that drops/coalesces excess typing indicators
+/// under load while leaving durable [`SupportCaseHost`] history completely untouched (`M16`).
+#[derive(Clone)]
+pub struct EphemeralSignalBus {
+    capacity: usize,
+    inner: Arc<RwLock<SignalBusInner>>,
+}
+
+impl EphemeralSignalBus {
+    /// Construct a bounded ephemeral signal bus holding at most `capacity` queued signals.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            inner: Arc::new(RwLock::new(SignalBusInner::default())),
+        }
+    }
+
+    /// Publish an ephemeral typing/presence signal. Returns `true` when queued, or `false` when
+    /// dropped due to queue saturation or unsupported target channel (never blocks durable sends!).
+    pub fn publish(&self, signal: EphemeralSignal) -> bool {
+        let caps = ChannelMutationSupport::for_channel(&signal.channel);
+        if signal.kind == EphemeralSignalKind::Typing && !caps.supports_typing_signal {
+            self.inner
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .dropped_under_load += 1;
+            return false;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.queue.len() >= self.capacity {
+            guard.dropped_under_load += 1;
+            return false;
+        }
+        guard.queue.push_back(signal);
+        true
+    }
+
+    /// Drain all currently queued ephemeral signals.
+    #[must_use]
+    pub fn drain(&self) -> Vec<EphemeralSignal> {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let out: Vec<EphemeralSignal> = guard.queue.drain(..).collect();
+        guard.delivered_total += u64::try_from(out.len()).unwrap_or(0);
+        out
+    }
+
+    /// Total signals dropped due to load or unsupported channels.
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped_under_load
+    }
+
+    /// Total signals drained for delivery.
+    #[must_use]
+    pub fn delivered_count(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delivered_total
     }
 }
