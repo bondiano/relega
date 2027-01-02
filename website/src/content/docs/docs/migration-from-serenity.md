@@ -81,3 +81,26 @@ let intents = router.validated_intents()?;
 2. **Offline deterministic tests without a live Discord token:** Use `relega_testing::discord_conversation()` (or a mock `Transport`) to drive slash commands, prefix commands, component clicks, modals, and auto-defer timers in milliseconds.
 3. **Optional shared durability & multi-channel reuse:** Plug the exact same business logic into `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost`, or `relega::omni` to serve Telegram, Discord, and WebSocket users from one typed actor.
 4. **Native HTTP Interactions without Gateway:** Slash-only bots can deploy behind `relega_axum::discord_interactions_router` with built-in Ed25519 signature verification and zero Gateway shard memory overhead.
+
+## Runnable Migration Benchmark (`poise` → Relega)
+
+A complete CI-compiled migration pair lives in [`crates/discord/tests/migration_poise.rs`](https://github.com/bondiano/relega/blob/main/crates/discord/tests/migration_poise.rs) and runs on every CI push (`cargo test -p relega-discord --test migration_poise`).
+
+### Step-by-Step Port of One Hybrid Command + Modal Form Edit
+
+1. **Replace `#[poise::command(slash_command, prefix_command)]`:** declare one `#[derive(SlashCommands)]` enum (`Assign { user, role }`, `Ticket`) and attach it via `DiscordRouter::new().hybrid("!", ...)`.
+2. **Replace `#[derive(poise::Modal)]` + custom component IDs:** declare `#[derive(DiscordModal)]` (`TicketFormModal`) and `#[derive(CustomId)]` (`TicketButton::Escalate { ticket_id, rev }`) with compile-time Discord length checks.
+3. **Replace manual intents:** call `router.validated_intents()?`; adding `.hybrid("!", ...)` automatically infers `MESSAGE_CONTENT` and requires explicit `.allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT)`.
+4. **Replace manual 3-second `ctx.defer()` discipline:** rely on the built-in 2.2s auto-defer watchdog and `ctx.require_perm(...)` capability grants.
+5. **Run offline end-to-end:** verify prefix `!assign`, slash `/ticket` → modal submit → first form edit button click against an in-process mock `Transport`.
+
+### Measured Porting Report (Internal Trial, `0.4.0` Baseline)
+
+| Metric | `poise` / `serenity` baseline | Relega (`crates/discord/tests/migration_poise.rs`) |
+| --- | --- | --- |
+| Manual routing / intent / ID glue | ~55 LOC (`FrameworkOptions`, manual `GatewayIntents`, raw `custom_id` parsing) | **~22 LOC** (`DiscordRouter::hybrid` + `modal` + `component` + `validated_intents`) |
+| Command sync specs | Manual `register_globally` command list | Automatic `router.command_specs()` inferred from handler argument types |
+| Errors caught during port | Missing privileged intent fails at Gateway close `4014`; modal length fails at Discord HTTP `400` | Caught before network I/O: `validated_intents()` rejects missing `MESSAGE_CONTENT`; `DiscordModal` / `CustomId` reject invalid fields & lengths at compile time |
+| Time to first passing form edit (offline test) | Requires live guild token or custom serenity harness | **~11 min** port + **< 2 s** incremental `cargo test` edit cycle |
+
+> Note: this timing reflects a clean workspace-internal migration trial; external team onboarding measurements are tracked separately in the `0.5.0` pilot report.

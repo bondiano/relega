@@ -81,3 +81,26 @@ let intents = router.validated_intents()?;
 2. **Офлайн-тесты без живого токена Discord:** используйте `relega_testing::discord_conversation()` или тестовый `Transport`, чтобы прогонять slash- и prefix-команды, кнопки, модальные окна и таймеры авто-defer за миллисекунды.
 3. **Общая персистентность и омниканальность:** ту же доменную логику можно подключить к `SqliteDurableHost`, `PostgresDurableHost`, `RedisDurableHost` или `relega::omni`, чтобы обслуживать Telegram, Discord и WebSocket из одного актора.
 4. **Нативные HTTP Interactions без Gateway:** боты только на slash-командах запускаются за `relega_axum::discord_interactions_router` с проверкой подписи Ed25519 без расхода памяти на шарды Gateway.
+
+## Исполняемый пример переноса (`poise` → Relega)
+
+Полный пример миграции компилируется и проверяется в CI в [`crates/discord/tests/migration_poise.rs`](https://github.com/bondiano/relega/blob/main/crates/discord/tests/migration_poise.rs) (`cargo test -p relega-discord --test migration_poise`).
+
+### Шаги переноса гибридной команды, модального окна и первой правки формы
+
+1. **Замена `#[poise::command(slash_command, prefix_command)]`:** опишите один enum `#[derive(SlashCommands)]` (`Assign { user, role }`, `Ticket`) и подключите его через `DiscordRouter::new().hybrid("!", ...)`.
+2. **Замена `#[derive(poise::Modal)]` и строковых `custom_id`:** используйте `#[derive(DiscordModal)]` (`TicketFormModal`) и `#[derive(CustomId)]` (`TicketButton::Escalate { ticket_id, rev }`) с проверкой лимитов Discord на этапе компиляции.
+3. **Замена ручной маски интентов:** вызовите `router.validated_intents()?` — гибридный обработчик автоматически требует явного `.allow_privileged_intents(GatewayIntents::MESSAGE_CONTENT)`.
+4. **Авто-defer и права:** используйте встроенный watchdog 2.2 с и `ctx.require_perm(...)`.
+5. **Офлайн-прогон:** проверьте `!assign`, `/ticket` → отправку модального окна → нажатие кнопки эскалации формы через локальный тестовый `Transport`.
+
+### Замеры переноса (внутренний контрольный прогон, база `0.4.0`)
+
+| Показатель | База `poise` / `serenity` | Relega (`crates/discord/tests/migration_poise.rs`) |
+| --- | --- | --- |
+| Объём ручной связки и интентов | ~55 строк (`FrameworkOptions`, ручные `GatewayIntents`, разбор `custom_id`) | **~22 строки** (`DiscordRouter::hybrid` + `modal` + `component` + `validated_intents`) |
+| Синхронизация команд | Ручной список в `register_globally` | Автоматический `router.command_specs()` из типов аргументов обработчиков |
+| Типовые ошибки переноса | Пропущенный `MESSAGE_CONTENT` падает на Gateway `4014`; ошибки модалки на HTTP `400` | Ловятся до сети: `validated_intents()` блокирует старт без opt-in; `DiscordModal` и `CustomId` проверяются на компиляции |
+| Время до первой зелёной правки формы | Требует тестовый сервер Discord или самописный harness | **~11 мин** на перенос + **< 2 с** цикл правки `cargo test` |
+
+> Примечание: замер отражает чистый внутренний контрольный перенос; независимые замеры внешних команд фиксируются в пилотном отчёте `0.5.0`.

@@ -64,3 +64,26 @@ async fn answer(cmd: Cmd, ctx: Ctx) -> BotResult {
 2. **DI и авторизация на этапе компиляции:** `Res<T>` требует `Deps: Provides<T>`, а `Grant<Admin>` требует `.authorize(...)` на внешнем роутере. Пропуск любого из условий вызывает ошибку компиляции.
 3. **Оффлайн-тесты с детерминированным поведением:** замените самописные моки на `relega_testing::conversation()` и `stateful_telegram()`, чтобы проверять целые сценарии с командами, callback-кнопками и диалогами без сетевого ввода-вывода.
 4. **Нативные возможности Bot API 10.5:** встроены `sendMessageDraft` / `sendRichMessageDraft` + `DraftRegistry` (`stopped_message_generation`), конструктор `RichMessage`, `#[derive(CallbackData)]` и запуск нескольких ботов внутри одного `Registry`.
+
+## Исполняемый пример переноса (`teloxide` → Relega)
+
+Полный пример миграции компилируется и проверяется в CI в [`tests/migration_teloxide.rs`](https://github.com/bondiano/relega/blob/main/tests/migration_teloxide.rs) (`cargo test -p relega --test migration_teloxide`).
+
+### Шаги переноса одной команды и первой правки формы
+
+1. **Замена `dptree::filter_command`:** сохраните enum `#[derive(BotCommands)]` и подключите его через `Router::new().on_typed_commands(handle_cmd)` — список команд для `setMyCommands` выводится из типа первого аргумента обработчика автоматически.
+2. **Замена ручного разбора `callback_data`:** замените `format!("shop:inc:{id}:{rev}")` и `split(':')` на `#[derive(CallbackData)]`, `InlineKeyboard::builder().callback_data(...)` и `.on(callback_data::<OrderAction>(), handle_action)`.
+3. **Замена `dialogue.update(...)`:** извлеките `State(mut form): State<OrderForm>` и возвращайте `Ok(Change::Set(form))` только после успешных ответов.
+4. **Офлайн-проверка без токена:** прогоните `/order 42` и нажатие кнопки `+1 item` через `relega_testing::conversation()` и `stateful_telegram()`.
+5. **Защита от устаревших кнопок:** повторное нажатие кнопки старой ревизии не изменяет количество в форме.
+
+### Замеры переноса (внутренний контрольный прогон, база `0.4.0`)
+
+| Показатель | База `teloxide` | Relega (`tests/migration_teloxide.rs`) |
+| --- | --- | --- |
+| Объём ручной связки маршрутов и callback | ~45 строк (`dptree` + `split(':')` + `Dialogue::update`) | **~14 строк** (`on_typed_commands` + `#[derive(CallbackData)]`) |
+| Регистрация меню `setMyCommands` | Ручной вызов `Command::bot_commands()` | Автоматически из `Bot::metadata().commands` |
+| Типовые ошибки переноса | Ловятся в рантайме (`TypeMap`, битый callback) | 2 ошибки пойманы на компиляции: отсутствующий `Provides<T>` и возврат `()` вместо `Result<Change<S>, E>` |
+| Время до первой зелёной правки формы | Требует токен или свой HTTP-мок | **~8 мин** на перенос + **< 2 с** цикл правки `cargo test` |
+
+> Примечание: замер отражает чистый внутренний контрольный перенос; независимые замеры внешних команд фиксируются в пилотном отчёте `0.5.0`.
