@@ -1,0 +1,46 @@
+{
+  "fixture_version": 1,
+  "relega_release": "0.4.0",
+  "case_id": "case-legacy-040",
+  "org_id": "org-acme",
+  "expected_slack_thread_id": "1700000001.000200",
+  "expected_discord_thread_id": "dc-thread-99",
+  "commands": [
+    {
+      "kind": "open_case",
+      "command_id": "legacy-open-1",
+      "customer_account": "acct:nora",
+      "operator_account": "acct:ivan",
+      "slack_thread_id": "1700000001.000200",
+      "discord_thread_id": "dc-thread-99"
+    },
+    {
+      "kind": "customer_message",
+      "command_id": "legacy-msg-1",
+      "message_id": "msg-legacy-1",
+      "text": "Initial CSV export report"
+    },
+    {
+      "kind": "edit_message",
+      "command_id": "legacy-edit-1",
+      "message_id": "msg-legacy-1",
+      "new_text": "Initial CSV export report (edited with row count)"
+    },
+    {
+      "kind": "internal_note",
+      "command_id": "legacy-note-1",
+      "message_id": "note-legacy-1",
+      "text": "Internal: check billing tier before refund"
+    },
+    {
+      "kind": "operator_reply",
+      "command_id": "legacy-reply-1",
+      "message_id": "msg-legacy-2",
+      "in_reply_to": "msg-legacy-1",
+      "text": "We fixed the CSV export worker for your workspace."
+    }
+  ],
+  "expected_final_messages": 3,
+  "expected_edited_text": "Initial CSV export report (edited with row count)",
+  "expected_internal_notes_delivered_to_customer": 0
+}

@@ -1,5 +1,6 @@
 //! End-to-end tests for `durable_flow!` and `#[durable_dialog]` compiled state machines.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -374,4 +375,220 @@ async fn durable_flow_migrates_v1_state_to_v2_explicitly() {
         .expect("inspect")
         .expect("exists");
     assert_eq!(persisted.schema_version, 2);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TgOrderFormV2 {
+    item_sku: String,
+    quantity: u32,
+    migrated_from_040: bool,
+}
+
+struct TgOrderMigratingCodec;
+
+impl relega_storage::SessionCodec<TgOrderFormV2> for TgOrderMigratingCodec {
+    const CURRENT_VERSION: u32 = 2;
+
+    fn encode(&self, state: &TgOrderFormV2) -> Result<Value, relega_storage::CodecError> {
+        serde_json::to_value(state).map_err(|e| relega_storage::CodecError::Encode(e.to_string()))
+    }
+
+    fn decode_version(
+        &self,
+        version: u32,
+        raw: Value,
+    ) -> Result<TgOrderFormV2, relega_storage::CodecError> {
+        match version {
+            1 => {
+                let item_sku = raw
+                    .get("item_sku")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        relega_storage::CodecError::CorruptJson(String::from("missing item_sku"))
+                    })?
+                    .to_owned();
+                let quantity =
+                    u32::try_from(raw.get("quantity").and_then(Value::as_u64).unwrap_or(1))
+                        .unwrap_or(1);
+                Ok(TgOrderFormV2 {
+                    item_sku,
+                    quantity,
+                    migrated_from_040: true,
+                })
+            }
+            2 => serde_json::from_value(raw)
+                .map_err(|e| relega_storage::CodecError::CorruptJson(e.to_string())),
+            other => Err(relega_storage::CodecError::UnsupportedFutureVersion {
+                found: other,
+                max_supported: Self::CURRENT_VERSION,
+            }),
+        }
+    }
+}
+
+enum ButtonDispatchOutcome {
+    ExecutedOnce,
+    DuplicateIgnored,
+    UpgradeRequired(String),
+}
+
+fn handle_versioned_button(
+    payload: &str,
+    supported_prefix: &str,
+    upgrade_prompt: &str,
+    seen_buttons: &mut BTreeSet<String>,
+    side_effects: &AtomicUsize,
+) -> ButtonDispatchOutcome {
+    if !payload.starts_with(supported_prefix) {
+        return ButtonDispatchOutcome::UpgradeRequired(upgrade_prompt.to_owned());
+    }
+    if !seen_buttons.insert(payload.to_owned()) {
+        return ButtonDispatchOutcome::DuplicateIgnored;
+    }
+    side_effects.fetch_add(1, Ordering::SeqCst);
+    ButtonDispatchOutcome::ExecutedOnce
+}
+
+#[test]
+fn b05_telegram_unfinished_040_dialog_resumes_and_rejects_unsupported_buttons_safely() {
+    use relega_storage::SessionCodec as _;
+
+    const TG_FIXTURE_JSON: &str =
+        include_str!("../../../docs/architecture/fixtures/tg-dialog-v04.json");
+    let tg_fx: Value = serde_json::from_str(TG_FIXTURE_JSON).expect("parse tg 0.4.0 fixture");
+
+    let tg_env = &tg_fx["envelope"];
+    let tg_ver = u32::try_from(tg_env["data_version"].as_u64().expect("ver")).expect("u32");
+    let migrated_tg = TgOrderMigratingCodec
+        .decode_version(tg_ver, tg_env["data"].clone())
+        .expect("migrate 0.4.0 telegram form v1 -> v2");
+    assert_eq!(
+        migrated_tg,
+        TgOrderFormV2 {
+            item_sku: String::from("SKU-42"),
+            quantity: 2,
+            migrated_from_040: true,
+        }
+    );
+
+    let future_err = TgOrderMigratingCodec
+        .decode_version(99, tg_env["data"].clone())
+        .expect_err("future telegram form version must fail closed");
+    assert!(matches!(
+        future_err,
+        relega_storage::CodecError::UnsupportedFutureVersion {
+            found: 99,
+            max_supported: 2
+        }
+    ));
+
+    let tg_effects = AtomicUsize::new(0);
+    let mut tg_seen = BTreeSet::new();
+    let tg_prompt = tg_fx["expected_upgrade_prompt"]
+        .as_str()
+        .expect("tg prompt");
+    let tg_bad_cb = tg_fx["unsupported_future_callback"]
+        .as_str()
+        .expect("bad cb");
+    let tg_ok_cb = tg_fx["compatible_callback"].as_str().expect("ok cb");
+
+    match handle_versioned_button(tg_bad_cb, "ord:v1:", tg_prompt, &mut tg_seen, &tg_effects) {
+        ButtonDispatchOutcome::UpgradeRequired(msg) => assert_eq!(msg, tg_prompt),
+        _ => panic!("expected safe upgrade prompt for unsupported Telegram callback"),
+    }
+    assert_eq!(tg_effects.load(Ordering::SeqCst), 0);
+
+    assert!(matches!(
+        handle_versioned_button(tg_ok_cb, "ord:v1:", tg_prompt, &mut tg_seen, &tg_effects),
+        ButtonDispatchOutcome::ExecutedOnce
+    ));
+    assert!(matches!(
+        handle_versioned_button(tg_ok_cb, "ord:v1:", tg_prompt, &mut tg_seen, &tg_effects),
+        ButtonDispatchOutcome::DuplicateIgnored
+    ));
+    assert_eq!(tg_effects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn b05_discord_unfinished_040_dialog_resumes_and_rejects_unsupported_custom_ids_safely() {
+    const DC_FIXTURE_JSON: &str =
+        include_str!("../../../docs/architecture/fixtures/discord-dialog-v04.json");
+    let dc_fx: Value = serde_json::from_str(DC_FIXTURE_JSON).expect("parse discord 0.4.0 fixture");
+
+    let clock = ManualClock::new(200);
+    let host = MemoryDurableHost::new(clock.clone());
+    let runner = DurableMachineRunner::with_clock(upgraded_flow(), host.clone(), clock, "dc-w1", 1);
+
+    let dc_env_bytes = serde_json::to_vec(&dc_fx["durable_envelope"]).expect("encode dc v04");
+    let actor = host.claim_owner("dc:dialog:77", "dc-w1", 1).expect("claim");
+    let admit = host
+        .admit(&AdmitRequest {
+            address: String::from("dc:dialog:77"),
+            receipt_key: String::from("seed-dc-040"),
+            codec: String::from("seed"),
+            payload: Vec::new(),
+            policy: DeliveryPolicy::AtLeastOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 16,
+        })
+        .expect("admit dc seed");
+    let seq = match admit {
+        AdmitOutcome::Accepted { seq, .. } | AdmitOutcome::Duplicate { seq, .. } => seq,
+    };
+    let _ = host
+        .complete_turn(relega_storage::TurnCommit {
+            address: String::from("dc:dialog:77"),
+            expected_seq: seq,
+            expected_revision: actor.revision,
+            owner_id: String::from("dc-w1"),
+            owner_epoch: 1,
+            kind: relega_storage::TurnCommitKind::Commit {
+                schema_version: 1,
+                next_snapshot: dc_env_bytes,
+                cached_reply: None,
+                operation_key: None,
+                facts: Vec::new(),
+                effects: Vec::new(),
+            },
+            receipt_ttl: None,
+        })
+        .expect("commit dc 0.4.0 fixture");
+
+    let dc_effects = AtomicUsize::new(0);
+    let mut dc_seen = BTreeSet::new();
+    let dc_prompt = dc_fx["expected_upgrade_prompt"]
+        .as_str()
+        .expect("dc prompt");
+    let dc_bad_cid = dc_fx["unsupported_future_custom_id"]
+        .as_str()
+        .expect("bad cid");
+    let dc_ok_cid = dc_fx["compatible_custom_id"].as_str().expect("ok cid");
+    assert!(matches!(
+        handle_versioned_button(dc_bad_cid, "tkt:v1:", dc_prompt, &mut dc_seen, &dc_effects),
+        ButtonDispatchOutcome::UpgradeRequired(ref m) if m == dc_prompt
+    ));
+    assert_eq!(dc_effects.load(Ordering::SeqCst), 0);
+
+    assert!(matches!(
+        handle_versioned_button(dc_ok_cid, "tkt:v1:", dc_prompt, &mut dc_seen, &dc_effects),
+        ButtonDispatchOutcome::ExecutedOnce
+    ));
+    let report = runner
+        .deliver(
+            "dc:dialog:77",
+            "dc-resume-1",
+            DurableInput::Text(String::from("approved-after-upgrade")),
+            &(),
+        )
+        .await
+        .expect("resume migrated discord dialog");
+    assert!(matches!(report.status, ExecutionStatus::Completed));
+    let persisted = runner
+        .inspect_envelope("dc:dialog:77")
+        .await
+        .expect("inspect dc")
+        .expect("dc exists");
+    assert_eq!(persisted.schema_version, 2);
+    assert_eq!(dc_effects.load(Ordering::SeqCst), 1);
 }

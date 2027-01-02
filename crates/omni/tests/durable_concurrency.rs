@@ -1088,3 +1088,334 @@ async fn m06_origin_copy_reply_mapping_echo_suppression_restart_replay_crash_unk
         }
     ));
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end M18 legacy support case evolution, rollback, thread-preservation, and unknown-schema fail-closed verification"
+)]
+async fn m18_support_case_history_evolution_thread_preservation_rollback_and_unknown_format_rejection()
+ {
+    use relega_omni::{
+        BindingVisibility, ChannelId, ChatBinding, IntegrationId, OmniKey, SupportCase,
+        SupportCaseHost, SupportCommand, SupportDeliveryWorker, SupportHostError, ThreadKey,
+    };
+    use relega_storage::{TurnCommit, TurnCommitKind};
+    use serde_json::Value;
+
+    const LEGACY_EXPORT_JSON: &str =
+        include_str!("../../../docs/architecture/fixtures/incident-export-v04-legacy.json");
+    let legacy_fixture: Value =
+        serde_json::from_str(LEGACY_EXPORT_JSON).expect("parse legacy 0.4.0 support fixture");
+    let expected_slack_thread = legacy_fixture["expected_slack_thread_id"]
+        .as_str()
+        .expect("slack thread");
+    let expected_discord_thread = legacy_fixture["expected_discord_thread_id"]
+        .as_str()
+        .expect("discord thread");
+
+    // 1. Seed a persisted 0.4.0-era support case with prior message versions (edit history),
+    //    external thread IDs (Slack + Discord), an internal note, and an UNPROCESSED outbox queue.
+    let mem_host = MemoryDurableHost::default();
+    let host = DynDurableHost::new(mem_host.clone());
+    let old_build_host = SupportCaseHost::new(host.clone(), "v04-node", 1);
+    let (org, case_key) = seed_acme_support_case(&old_build_host).await;
+
+    let int_slack_legacy = IntegrationId::try_new("int:slack-legacy").expect("int");
+    let int_discord_legacy = IntegrationId::try_new("int:discord-legacy").expect("int");
+    for (cmd_id, binding_id, int_id, ch, conv, thread, vis) in [
+        (
+            "m18-bind-slack",
+            "bind:slack-legacy",
+            int_slack_legacy.clone(),
+            ChannelId::SLACK,
+            "C-legacy",
+            expected_slack_thread,
+            BindingVisibility::InternalStaff,
+        ),
+        (
+            "m18-bind-discord",
+            "bind:discord-legacy",
+            int_discord_legacy.clone(),
+            ChannelId::DISCORD,
+            "D-legacy",
+            expected_discord_thread,
+            BindingVisibility::ExternalClient,
+        ),
+    ] {
+        let _ = old_build_host
+            .submit(
+                &case_key,
+                cmd_id,
+                SupportCommand::AttachBinding {
+                    org_id: org.clone(),
+                    binding: ChatBinding {
+                        binding_id: String::from(binding_id),
+                        org_id: org.clone(),
+                        integration_id: int_id,
+                        channel: ch,
+                        thread: ThreadKey::threaded(conv, thread),
+                        visibility: vis,
+                        owner_account_id: None,
+                        active: true,
+                    },
+                },
+            )
+            .await
+            .expect("attach legacy threaded binding");
+    }
+
+    // Customer posts message, edits it (creating v1 -> v2 message version history), staff posts
+    // an internal note, and operator posts a public reply — ALL left pending in the outbox!
+    let _ = old_build_host
+        .submit(
+            &case_key,
+            "m18-msg-1",
+            SupportCommand::PostPublicReply {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:nora"),
+                message_id: String::from("msg-legacy-1"),
+                text: String::from("Initial CSV export report"),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: Some(String::from("bind:tg-nora")),
+                origin_remote: None,
+                remote_event_id: None,
+            },
+        )
+        .await
+        .expect("customer msg");
+    let _ = old_build_host
+        .submit(
+            &case_key,
+            "m18-edit-1",
+            SupportCommand::EditMessage {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:nora"),
+                message_id: String::from("msg-legacy-1"),
+                expected_version: 1,
+                new_text: String::from("Initial CSV export report (edited with row count)"),
+                requested_visibility: None,
+            },
+        )
+        .await
+        .expect("edit msg");
+    let _ = old_build_host
+        .submit(
+            &case_key,
+            "m18-note-1",
+            SupportCommand::PostInternalNote {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:ivan"),
+                message_id: String::from("note-legacy-1"),
+                text: String::from("Internal: check billing tier before refund"),
+                in_reply_to: None,
+                reply_to_remote: None,
+                origin_binding_id: None,
+                origin_remote: None,
+                remote_event_id: None,
+            },
+        )
+        .await
+        .expect("internal note");
+    let _ = old_build_host
+        .submit(
+            &case_key,
+            "m18-reply-1",
+            SupportCommand::PostPublicReply {
+                org_id: org.clone(),
+                actor_account_id: String::from("acct:ivan"),
+                message_id: String::from("msg-legacy-2"),
+                text: String::from("We fixed the CSV export worker for your workspace."),
+                in_reply_to: Some(String::from("msg-legacy-1")),
+                reply_to_remote: None,
+                origin_binding_id: None,
+                origin_remote: None,
+                remote_event_id: None,
+            },
+        )
+        .await
+        .expect("operator reply");
+
+    // 2. Capture pre-upgrade rollback snapshot BEFORE opening on the upgraded version!
+    let rollback_snapshot = mem_host.export_durable_snapshot();
+    assert!(
+        !old_build_host
+            .outbox_jobs(&case_key)
+            .await
+            .expect("pending outbox")
+            .is_empty(),
+        "legacy case must have unprocessed outbox jobs prior to upgrade"
+    );
+
+    // 3. Open the exact persisted state on the upgraded 0.5.0 SupportCaseHost & verify rollback
+    //    before any new write preserves exact snapshot parity.
+    let upgraded_host = SupportCaseHost::new(host.clone(), "v05-node", 2);
+    let loaded_before_write: SupportCase = upgraded_host
+        .load_case(&case_key)
+        .await
+        .expect("load legacy case on upgraded build");
+    let edited_msg = loaded_before_write
+        .messages
+        .iter()
+        .find(|m| m.message_id == "msg-legacy-1")
+        .expect("edited message present");
+    assert_eq!(edited_msg.version, 2);
+    assert_eq!(
+        edited_msg.text,
+        legacy_fixture["expected_edited_text"]
+            .as_str()
+            .expect("edited text")
+    );
+    assert_eq!(
+        loaded_before_write.messages.len(),
+        usize::try_from(
+            legacy_fixture["expected_final_messages"]
+                .as_u64()
+                .expect("count")
+        )
+        .expect("usize")
+    );
+
+    // Rollback check prior to any new write: restoring into a fresh v0.4 host matches 100%!
+    let rolled_back_host = MemoryDurableHost::default();
+    let _ = rolled_back_host
+        .import_durable_snapshot(&rollback_snapshot)
+        .expect("rollback import");
+    assert!(
+        rollback_snapshot
+            .compare_parity(&rolled_back_host.export_durable_snapshot())
+            .matches,
+        "rollback before new write must achieve 100% parity"
+    );
+
+    // 4. Drain unprocessed legacy outbox jobs -> verify old replies target their EXACT original
+    //    threads (Slack & Discord) and internal notes NEVER leak to external client bindings!
+    let tg_sink = Arc::new(RecordingSupportSink::new("tg"));
+    let web_sink = Arc::new(RecordingSupportSink::new("web"));
+    let slack_sink = Arc::new(RecordingSupportSink::new("sl"));
+    let discord_sink = Arc::new(RecordingSupportSink::new("dc"));
+    let worker = SupportDeliveryWorker::new(upgraded_host.clone());
+    worker.register_channel_sink(ChannelId::TELEGRAM, tg_sink.clone());
+    worker.register_channel_sink(ChannelId::WEB, web_sink.clone());
+    worker.register_channel_sink(ChannelId::SLACK, slack_sink.clone());
+    worker.register_channel_sink(ChannelId::DISCORD, discord_sink.clone());
+
+    let drained = worker
+        .drain_case(&case_key)
+        .await
+        .expect("drain legacy queue");
+    assert!(!drained.is_empty());
+
+    let slack_sent = slack_sink.sent();
+    assert!(
+        slack_sent
+            .iter()
+            .any(|(peer, _)| peer.thread_id.as_deref() == Some(expected_slack_thread)),
+        "legacy Slack deliveries must address original thread_id {expected_slack_thread}"
+    );
+    let discord_sent = discord_sink.sent();
+    assert!(
+        discord_sent
+            .iter()
+            .any(|(peer, _)| peer.thread_id.as_deref() == Some(expected_discord_thread)),
+        "legacy Discord deliveries must address original thread_id {expected_discord_thread}"
+    );
+    for (label, deliveries) in [
+        ("telegram", tg_sink.sent()),
+        ("web", web_sink.sent()),
+        ("discord", discord_sent),
+    ] {
+        for (_, replies) in deliveries {
+            assert!(
+                !replies
+                    .iter()
+                    .any(|r| format!("{r:?}").contains("check billing tier")),
+                "internal note leaked to external client channel {label}!"
+            );
+        }
+    }
+
+    // 5. Unknown future schema version MUST be rejected BEFORE any mutation!
+    let future_key = OmniKey::shared_case(org.as_str(), "future-99");
+    let future_addr = future_key.storage_key();
+    let _ = mem_host
+        .claim_owner(&future_addr, "v99-node", 1)
+        .expect("claim");
+    let admit = mem_host
+        .admit(&AdmitRequest {
+            address: future_addr.clone(),
+            receipt_key: String::from("seed-future-99"),
+            codec: String::from("seed"),
+            payload: Vec::new(),
+            policy: DeliveryPolicy::AtLeastOnce,
+            source_id: None,
+            source_stream: None,
+            inbox_capacity: 16,
+        })
+        .expect("admit future");
+    let seq = match admit {
+        relega_storage::AdmitOutcome::Accepted { seq, .. }
+        | relega_storage::AdmitOutcome::Duplicate { seq, .. } => seq,
+    };
+    let future_bytes = br#"{"schema":99,"future_only":true}"#.to_vec();
+    let _ = mem_host
+        .complete_turn(TurnCommit {
+            address: future_addr.clone(),
+            expected_seq: seq,
+            expected_revision: 0,
+            owner_id: String::from("v99-node"),
+            owner_epoch: 1,
+            kind: TurnCommitKind::Commit {
+                schema_version: 99,
+                next_snapshot: future_bytes.clone(),
+                cached_reply: None,
+                operation_key: None,
+                facts: Vec::new(),
+                effects: Vec::new(),
+            },
+            receipt_ttl: None,
+        })
+        .expect("commit future schema");
+
+    let load_err = upgraded_host
+        .load_case(&future_key)
+        .await
+        .expect_err("unknown future schema must fail closed on load");
+    assert!(matches!(
+        load_err,
+        SupportHostError::UnsupportedSchemaVersion {
+            found: 99,
+            max_supported: 1
+        }
+    ));
+
+    let submit_err = upgraded_host
+        .submit(
+            &future_key,
+            "m18-future-write",
+            SupportCommand::CloseCase {
+                org_id: org,
+                actor_account_id: String::from("acct:ivan"),
+            },
+        )
+        .await
+        .expect_err("unknown future schema must fail closed BEFORE mutating state");
+    assert!(matches!(
+        submit_err,
+        SupportHostError::UnsupportedSchemaVersion {
+            found: 99,
+            max_supported: 1
+        }
+    ));
+    let actor_after = mem_host.actor(&future_addr).expect("actor intact");
+    assert_eq!(actor_after.revision, 1, "revision must not change");
+    assert_eq!(
+        actor_after.snapshot, future_bytes,
+        "snapshot must not change"
+    );
+    assert!(
+        mem_host.peek_head(&future_addr).is_none(),
+        "rejected future schema must not enqueue inbox work"
+    );
+}

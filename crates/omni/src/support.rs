@@ -1754,6 +1754,16 @@ pub enum SupportHostError {
     /// Simulated fault hook aborted before transaction commit (used for crash-atomicity tests).
     #[error("simulated crash before commit")]
     SimulatedCrashBeforeCommit,
+    /// Persisted case snapshot uses a newer incompatible schema version (`M18`).
+    #[error(
+        "unsupported support case schema version {found} (max supported {max_supported}); upgrade runtime before mutating"
+    )]
+    UnsupportedSchemaVersion {
+        /// Schema version stored in durable state.
+        found: u32,
+        /// Highest schema version supported by this build.
+        max_supported: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1812,6 +1822,12 @@ impl SupportCaseHost {
         let Some(actor) = self.host.actor(&addr).await? else {
             return Ok(SupportCase::default());
         };
+        if actor.schema_version > SUPPORT_SCHEMA_VERSION {
+            return Err(SupportHostError::UnsupportedSchemaVersion {
+                found: actor.schema_version,
+                max_supported: SUPPORT_SCHEMA_VERSION,
+            });
+        }
         if actor.snapshot.is_empty() {
             return Ok(SupportCase::default());
         }
@@ -1869,6 +1885,14 @@ impl SupportCaseHost {
         F: FnOnce() -> bool + Send,
     {
         let addr = case_key.storage_key();
+        if let Some(existing) = self.host.actor(&addr).await?
+            && existing.schema_version > SUPPORT_SCHEMA_VERSION
+        {
+            return Err(SupportHostError::UnsupportedSchemaVersion {
+                found: existing.schema_version,
+                max_supported: SUPPORT_SCHEMA_VERSION,
+            });
+        }
         let receipt_key = format!("support:{addr}:{command_id}");
         let payload = serde_json::to_vec(&command)?;
 
@@ -1968,6 +1992,12 @@ impl SupportCaseHost {
                         .await?
                 }
             };
+            if actor.schema_version > SUPPORT_SCHEMA_VERSION {
+                return Err(SupportHostError::UnsupportedSchemaVersion {
+                    found: actor.schema_version,
+                    max_supported: SUPPORT_SCHEMA_VERSION,
+                });
+            }
             let state: SupportCase = if actor.snapshot.is_empty() {
                 SupportCase::default()
             } else {

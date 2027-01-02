@@ -1,0 +1,31 @@
+{
+  "fixture_version": 1,
+  "relega_release": "0.4.0",
+  "platform": "discord",
+  "flow_name": "upgraded",
+  "durable_envelope": {
+    "execution_id": "dc-exec-040-77",
+    "flow_name": "upgraded",
+    "schema_version": 1,
+    "state_json": {
+      "pc": "Resume1",
+      "vars": {
+        "note": null
+      }
+    },
+    "journal": {
+      "entries": {}
+    },
+    "awakeables": {
+      "records": {}
+    },
+    "status": {
+      "WaitingText": {
+        "prompt": "Note:"
+      }
+    }
+  },
+  "compatible_custom_id": "tkt:v1:approve:77@3",
+  "unsupported_future_custom_id": "tkt:v99:approve:77@3",
+  "expected_upgrade_prompt": "This interaction button is from an incompatible version. Please reopen the command to continue."
+}

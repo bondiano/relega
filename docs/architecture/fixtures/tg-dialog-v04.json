@@ -1,0 +1,19 @@
+{
+  "fixture_version": 1,
+  "relega_release": "0.4.0",
+  "platform": "telegram",
+  "flow_name": "order_checkout",
+  "envelope": {
+    "envelope_version": 1,
+    "flow_id": "order_checkout",
+    "step": "await_confirm",
+    "data_version": 1,
+    "data": {
+      "item_sku": "SKU-42",
+      "quantity": 2
+    }
+  },
+  "compatible_callback": "ord:v1:confirm:42",
+  "unsupported_future_callback": "ord:v99:confirm:42",
+  "expected_upgrade_prompt": "This button belongs to a newer or deprecated dialog version. Please run /start to refresh."
+}
