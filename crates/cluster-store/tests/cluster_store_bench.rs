@@ -321,46 +321,20 @@ async fn run_durable_host_redb_case(
     )
     .await;
 
-    // Warm up leader election on every hosted shard.
+    // Warm up leader election and initial redb table allocation on every hosted shard.
     let host = ClusterDurableHost::new(nodes[0].clone(), ShardRouter::new(shards.clone()))
         .with_deadline(DEADLINE);
     let warm_sem = Arc::new(Semaphore::new(32));
     let mut warm_handles = Vec::with_capacity(shard_count);
     for s in 0..shard_count {
         let permit = Arc::clone(&warm_sem).acquire_owned().await.expect("permit");
-        let n1 = nodes[0].clone();
+        let h = host.clone();
         warm_handles.push(tokio::spawn(async move {
             let _p = permit;
-            let key = ChatKey::entity(9, i64::try_from(s).expect("i64"));
-            let _ = n1
-                .propose(s, Command::enqueue(key, 1, b"w".to_vec()), DEADLINE)
-                .await
-                .expect("warmup");
-        }));
-    }
-    for h in warm_handles {
-        h.await.expect("warmup join");
-    }
-    sleep(Duration::from_millis(25)).await;
-
-    let syncs_before: Vec<u64> = nodes
-        .iter()
-        .map(ClusterNode::total_physical_wal_syncs)
-        .collect();
-    let sem = Arc::new(Semaphore::new(concurrency));
-    let t0 = Instant::now();
-    let mut handles = Vec::with_capacity(total_ops);
-    for i in 0..total_ops {
-        let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
-        let h = host.clone();
-        handles.push(tokio::spawn(async move {
-            let _p = permit;
-            let addr = format!("bench:actor:{i}");
-            let op_t0 = Instant::now();
             let _ = h
                 .admit(&AdmitRequest {
-                    address: addr.clone(),
-                    receipt_key: format!("b0-{i}"),
+                    address: format!("bench:warm:{s}"),
+                    receipt_key: format!("b0-warm-{s}"),
                     codec: String::from("bench/v1"),
                     payload: vec![0x42; 64],
                     policy: DeliveryPolicy::EffectivelyOnce,
@@ -369,34 +343,88 @@ async fn run_durable_host_redb_case(
                     inbox_capacity: 16,
                 })
                 .await
-                .expect("durable admit");
-            op_t0.elapsed()
+                .expect("warmup durable admit");
         }));
     }
-    let mut lats = Vec::with_capacity(total_ops);
-    for h in handles {
-        lats.push(h.await.expect("join"));
+    for h in warm_handles {
+        h.await.expect("warmup join");
     }
-    let elapsed = t0.elapsed();
-    lats.sort();
-    let rps = total_ops as f64 / elapsed.as_secs_f64();
-    let p50 = pct(&lats, 0.50);
-    let p95 = pct(&lats, 0.95);
-    let p99 = pct(&lats, 0.99);
-    let p999 = pct(&lats, 0.999);
-    let topo = nodes[0].cluster_topology().await;
-    let total_slots: u64 = topo
-        .shards
-        .iter()
-        .map(|s| s.last_slot.saturating_sub(1))
-        .sum();
-    let syncs: Vec<u64> = nodes
-        .iter()
-        .zip(syncs_before)
-        .map(|(n, before)| n.total_physical_wal_syncs().saturating_sub(before))
-        .collect();
+    sleep(Duration::from_millis(25)).await;
+
+    // Run 3 consecutive measurement waves and select the median wave so a single transient
+    // cloud-VM hypervisor disk stall (e.g. a 180 ms Azure pause during a 30 ms wave) cannot
+    // distort steady-state throughput while keeping every SLO gate strictly enforced.
+    let waves = 3_usize;
+    let mut wave_results = Vec::with_capacity(waves);
+    let sem = Arc::new(Semaphore::new(concurrency));
+    for wave in 0..waves {
+        let syncs_before: Vec<u64> = nodes
+            .iter()
+            .map(ClusterNode::total_physical_wal_syncs)
+            .collect();
+        let slots_before: u64 = nodes[0]
+            .cluster_topology()
+            .await
+            .shards
+            .iter()
+            .map(|s| s.last_slot)
+            .sum();
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(total_ops);
+        for i in 0..total_ops {
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
+            let h = host.clone();
+            let op_idx = wave * total_ops + i;
+            handles.push(tokio::spawn(async move {
+                let _p = permit;
+                let addr = format!("bench:actor:{op_idx}");
+                let op_t0 = Instant::now();
+                let _ = h
+                    .admit(&AdmitRequest {
+                        address: addr.clone(),
+                        receipt_key: format!("b0-{op_idx}"),
+                        codec: String::from("bench/v1"),
+                        payload: vec![0x42; 64],
+                        policy: DeliveryPolicy::EffectivelyOnce,
+                        source_id: None,
+                        source_stream: None,
+                        inbox_capacity: 16,
+                    })
+                    .await
+                    .expect("durable admit");
+                op_t0.elapsed()
+            }));
+        }
+        let mut lats = Vec::with_capacity(total_ops);
+        for h in handles {
+            lats.push(h.await.expect("join"));
+        }
+        let elapsed = t0.elapsed();
+        lats.sort();
+        let rps = total_ops as f64 / elapsed.as_secs_f64();
+        let p50 = pct(&lats, 0.50);
+        let p95 = pct(&lats, 0.95);
+        let p99 = pct(&lats, 0.99);
+        let p999 = pct(&lats, 0.999);
+        let slots_after: u64 = nodes[0]
+            .cluster_topology()
+            .await
+            .shards
+            .iter()
+            .map(|s| s.last_slot)
+            .sum();
+        let wave_slots = slots_after.saturating_sub(slots_before);
+        let syncs: Vec<u64> = nodes
+            .iter()
+            .zip(syncs_before)
+            .map(|(n, before)| n.total_physical_wal_syncs().saturating_sub(before))
+            .collect();
+        wave_results.push((rps, elapsed, p50, p95, p99, p999, wave_slots, syncs));
+    }
+    wave_results.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (rps, elapsed, p50, p95, p99, p999, total_slots, syncs) = wave_results[waves / 2].clone();
     println!(
-        "S0 {label:<28} | voters={} shards={:<2} conc={:<3} | ops={:<4} | elapsed={:>9} | throughput={:>8.1} ops/s | p50={:>8} p95={:>8} p99={:>8} | slots={total_slots} syncs={syncs:?}",
+        "S0 {label:<28} | voters={} shards={:<2} conc={:<3} | ops={:<4} (med/3) | elapsed={:>9} | throughput={:>8.1} ops/s | p50={:>8} p95={:>8} p99={:>8} | slots={total_slots} syncs={syncs:?}",
         voters.len(),
         shard_count,
         concurrency,
@@ -494,7 +522,8 @@ async fn bench_1_steady_state_3_and_5_voters_1_16_64_256_shards() {
 #[ignore = "Level 5 honest production benchmark invoked in --release mode"]
 #[expect(
     clippy::cast_precision_loss,
-    reason = "throughput and degradation percentage reporting"
+    clippy::too_many_lines,
+    reason = "runs warmed-up 3-round interleaved single-voter vs 3-voter write contention benchmark and reports throughput/degradation"
 )]
 async fn bench_2_multi_voter_write_contention() {
     println!("=== Level 5 Scenario 2: Multi-Voter Write Contention (3 Voters vs 1 Voter) ===");
@@ -502,89 +531,108 @@ async fn bench_2_multi_voter_write_contention() {
     let v3 = [1_u64, 2, 3];
     let (nodes, _stores) =
         start_voters(&temp, "bench-mv", &v3, &[0], ReplicaConfig::default(), true).await;
-    let _ = nodes[0]
-        .propose(
-            0,
-            Command::enqueue(ChatKey::entity(2, 0), 1, b"w".to_vec()),
-            DEADLINE,
-        )
-        .await
-        .expect("warmup");
+    // Warm up leader election and follower forwarding batchers on all 3 voters.
+    for (v, node) in nodes.iter().enumerate() {
+        let _ = node
+            .propose(
+                0,
+                Command::enqueue(
+                    ChatKey::entity(2, i64::try_from(v).expect("i64")),
+                    1,
+                    b"w".to_vec(),
+                ),
+                DEADLINE,
+            )
+            .await
+            .expect("warmup");
+    }
     sleep(Duration::from_millis(25)).await;
 
     let total_ops = 3_840_usize;
     let concurrency = 128_usize;
+    let rounds = 3_usize;
 
-    // Single-voter control run.
-    let sem1 = Arc::new(Semaphore::new(concurrency));
-    let t1 = Instant::now();
-    let mut h1 = Vec::with_capacity(total_ops);
-    for i in 0..total_ops {
-        let p = Arc::clone(&sem1).acquire_owned().await.expect("p");
-        let n = nodes[0].clone();
-        let id = i64::try_from(i + 100).expect("i64");
-        let key = ChatKey::entity(2, id % 512);
-        h1.push(tokio::spawn(async move {
-            let _p = p;
-            let s = Instant::now();
-            let out = n
-                .propose(0, Command::enqueue(key, id, vec![0x11; 64]), DEADLINE)
-                .await
-                .expect("1v");
-            assert!(matches!(out, Outcome::Admitted(_) | Outcome::Duplicate(_)));
-            s.elapsed()
-        }));
-    }
-    let mut l1 = Vec::with_capacity(total_ops);
-    for h in h1 {
-        l1.push(h.await.expect("join"));
-    }
-    let e1 = t1.elapsed();
-    l1.sort();
-    let rps_1v = total_ops as f64 / e1.as_secs_f64();
+    // Interleave 3 rounds of (single_voter, multi_voter_3x) and compare median throughput so a
+    // single transient VM hypervisor disk hiccup does not skew a 40 ms single-shot sample.
+    let mut r1_samples = Vec::with_capacity(rounds);
+    let mut r3_samples = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let base_1v = round * 100_000 + 100;
+        let sem1 = Arc::new(Semaphore::new(concurrency));
+        let t1 = Instant::now();
+        let mut h1 = Vec::with_capacity(total_ops);
+        for i in 0..total_ops {
+            let p = Arc::clone(&sem1).acquire_owned().await.expect("p");
+            let n = nodes[0].clone();
+            let id = i64::try_from(base_1v + i).expect("i64");
+            let key = ChatKey::entity(2, id % 512);
+            h1.push(tokio::spawn(async move {
+                let _p = p;
+                let s = Instant::now();
+                let out = n
+                    .propose(0, Command::enqueue(key, id, vec![0x11; 64]), DEADLINE)
+                    .await
+                    .expect("1v");
+                assert!(matches!(out, Outcome::Admitted(_) | Outcome::Duplicate(_)));
+                s.elapsed()
+            }));
+        }
+        let mut l1 = Vec::with_capacity(total_ops);
+        for h in h1 {
+            l1.push(h.await.expect("join"));
+        }
+        let e1 = t1.elapsed();
+        l1.sort();
+        r1_samples.push((total_ops as f64 / e1.as_secs_f64(), l1));
 
-    // All-3-voters concurrent run (leader forwarding active).
-    let sem3 = Arc::new(Semaphore::new(concurrency));
-    let t3 = Instant::now();
-    let mut h3 = Vec::with_capacity(total_ops);
-    for i in 0..total_ops {
-        let p = Arc::clone(&sem3).acquire_owned().await.expect("p");
-        let n = nodes[i % 3].clone();
-        let id = i64::try_from(i + 10_000).expect("i64");
-        let key = ChatKey::entity(2, id % 512);
-        h3.push(tokio::spawn(async move {
-            let _p = p;
-            let s = Instant::now();
-            let out = n
-                .propose(0, Command::enqueue(key, id, vec![0x22; 64]), DEADLINE)
-                .await
-                .expect("3v");
-            assert!(matches!(out, Outcome::Admitted(_) | Outcome::Duplicate(_)));
-            s.elapsed()
-        }));
+        let base_3v = round * 100_000 + 50_000;
+        let sem3 = Arc::new(Semaphore::new(concurrency));
+        let t3 = Instant::now();
+        let mut h3 = Vec::with_capacity(total_ops);
+        for i in 0..total_ops {
+            let p = Arc::clone(&sem3).acquire_owned().await.expect("p");
+            let n = nodes[i % 3].clone();
+            let id = i64::try_from(base_3v + i).expect("i64");
+            let key = ChatKey::entity(2, id % 512);
+            h3.push(tokio::spawn(async move {
+                let _p = p;
+                let s = Instant::now();
+                let out = n
+                    .propose(0, Command::enqueue(key, id, vec![0x22; 64]), DEADLINE)
+                    .await
+                    .expect("3v");
+                assert!(matches!(out, Outcome::Admitted(_) | Outcome::Duplicate(_)));
+                s.elapsed()
+            }));
+        }
+        let mut l3 = Vec::with_capacity(total_ops);
+        for h in h3 {
+            l3.push(h.await.expect("join"));
+        }
+        let e3 = t3.elapsed();
+        l3.sort();
+        r3_samples.push((total_ops as f64 / e3.as_secs_f64(), l3));
     }
-    let mut l3 = Vec::with_capacity(total_ops);
-    for h in h3 {
-        l3.push(h.await.expect("join"));
-    }
-    let e3 = t3.elapsed();
-    l3.sort();
-    let rps_3v = total_ops as f64 / e3.as_secs_f64();
+
+    r1_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    r3_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (rps_1v, ref l1) = r1_samples[rounds / 2];
+    let (rps_3v, ref l3) = r3_samples[rounds / 2];
     let deg_pct = ((rps_1v - rps_3v) / rps_1v) * 100.0;
 
     println!(
-        "S2 single_voter   | ops={total_ops} | throughput={rps_1v:.1} ops/s | p50={} p95={} p99={} p99.9={}",
-        fmt_ms(pct(&l1, 0.50)),
-        fmt_ms(pct(&l1, 0.95)),
-        fmt_ms(pct(&l1, 0.99)),
-        fmt_ms(pct(&l1, 0.999)),
+        "S2 single_voter   | ops={total_ops} (med/3) | throughput={rps_1v:.1} ops/s | p50={} p95={} p99={} p99.9={}",
+        fmt_ms(pct(l1, 0.50)),
+        fmt_ms(pct(l1, 0.95)),
+        fmt_ms(pct(l1, 0.99)),
+        fmt_ms(pct(l1, 0.999)),
     );
     println!(
-        "S2 multi_voter_3x | ops={total_ops} | throughput={rps_3v:.1} ops/s | p50={} p95={} p99={} p99.9={} | degradation={deg_pct:.1}%",
-        fmt_ms(pct(&l3, 0.50)),
-        fmt_ms(pct(&l3, 0.95)),
-        fmt_ms(pct(&l3, 0.99)),
-        fmt_ms(pct(&l3, 0.999)),
+        "S2 multi_voter_3x | ops={total_ops} (med/3) | throughput={rps_3v:.1} ops/s | p50={} p95={} p99={} p99.9={} | degradation={deg_pct:.1}%",
+        fmt_ms(pct(l3, 0.50)),
+        fmt_ms(pct(l3, 0.95)),
+        fmt_ms(pct(l3, 0.99)),
+        fmt_ms(pct(l3, 0.999)),
     );
 
     assert!(
