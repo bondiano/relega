@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
+use relega_core::metadata::{AppMetadata, EdgeOrigin, EdgeResolution};
 use relega_core::translate::Translator;
 use relega_flow::dialog::Dialog;
 use relega_flow::dialog::engine::{CompiledDialog, ErasedWindow, SUB_SEPARATOR};
@@ -105,6 +106,131 @@ pub enum EdgeKind {
 #[must_use]
 pub fn default_texts() -> Vec<String> {
     vec![String::from("sample")]
+}
+
+/// Build a deterministic module/architecture [`Graph`] directly from Telegram-independent
+/// [`AppMetadata`], reusing [`to_dot`] and [`to_mermaid`] for arbitrary applications (`X04`).
+///
+/// Strictly separates `Declared` (contract), `Extracted` (static code/routes), and `Observed`
+/// (trace) edges, and marks any [`EdgeResolution::Dynamic`] link with [`EdgeKind::Unknown`]
+/// (dashed style in DOT/Mermaid) so unresolved runtime wiring is never hidden.
+#[must_use]
+pub fn of_app_metadata(meta: &AppMetadata) -> Graph {
+    let mut node_map: BTreeMap<String, Node> = BTreeMap::new();
+    for owner in &meta.owners {
+        let id = format!("owner:{}", owner.name);
+        node_map.insert(
+            id.clone(),
+            Node {
+                id,
+                label: format!("Owner: {} (ns={})", owner.name, owner.namespace),
+                kind: NodeKind::Step,
+                group: Some(String::from("owners")),
+            },
+        );
+    }
+
+    let mut edges: Vec<Edge> = Vec::with_capacity(meta.edges.len());
+    for app_edge in &meta.edges {
+        for endpoint in [&app_edge.from, &app_edge.to] {
+            node_map
+                .entry(endpoint.clone())
+                .or_insert_with(|| classify_app_node(endpoint));
+        }
+        let origin_tag = match app_edge.origin {
+            EdgeOrigin::Declared => "declared",
+            EdgeOrigin::Extracted => "extracted",
+            EdgeOrigin::Observed => "observed",
+        };
+        let (kind, label) = match &app_edge.resolution {
+            EdgeResolution::Static => {
+                let edge_kind = match app_edge.origin {
+                    EdgeOrigin::Declared => EdgeKind::Declared,
+                    EdgeOrigin::Extracted | EdgeOrigin::Observed => EdgeKind::Probed,
+                };
+                (edge_kind, format!("[{origin_tag}] {}", app_edge.label))
+            }
+            EdgeResolution::Dynamic { reason } => (
+                EdgeKind::Unknown,
+                format!("[{origin_tag}/dynamic: {reason}] {}", app_edge.label),
+            ),
+        };
+        edges.push(Edge {
+            from: app_edge.from.clone(),
+            to: app_edge.to.clone(),
+            label,
+            kind,
+        });
+    }
+
+    edges.sort_by(|a, b| {
+        (&a.from, &a.to, &a.label, a.kind).cmp(&(&b.from, &b.to, &b.label, b.kind))
+    });
+    edges.dedup();
+
+    let mut nodes: Vec<Node> = node_map.into_values().collect();
+    nodes.sort_by(|a, b| (node_rank(a.kind), &a.id).cmp(&(node_rank(b.kind), &b.id)));
+
+    Graph {
+        name: meta.app_name.clone(),
+        nodes,
+        edges,
+        truncated: false,
+        unreached: Vec::new(),
+    }
+}
+
+fn classify_app_node(id: &str) -> Node {
+    if let Some(rest) = id.strip_prefix("owner:") {
+        Node {
+            id: id.to_owned(),
+            label: format!("Owner: {rest}"),
+            kind: NodeKind::Step,
+            group: Some(String::from("owners")),
+        }
+    } else if let Some(rest) = id.strip_prefix("command:") {
+        Node {
+            id: id.to_owned(),
+            label: format!("Command: {rest}"),
+            kind: NodeKind::Input,
+            group: Some(String::from("sources")),
+        }
+    } else if let Some(rest) = id.strip_prefix("route:") {
+        Node {
+            id: id.to_owned(),
+            label: format!("Route: {rest}"),
+            kind: NodeKind::Entry,
+            group: Some(String::from("sources")),
+        }
+    } else if let Some(rest) = id.strip_prefix("event:") {
+        Node {
+            id: id.to_owned(),
+            label: format!("Event: {rest}"),
+            kind: NodeKind::Step,
+            group: Some(String::from("events")),
+        }
+    } else if let Some(rest) = id.strip_prefix("effect:") {
+        Node {
+            id: id.to_owned(),
+            label: format!("Effect: {rest}"),
+            kind: NodeKind::External,
+            group: Some(String::from("effects")),
+        }
+    } else if let Some(rest) = id.strip_prefix("adapter:") {
+        Node {
+            id: id.to_owned(),
+            label: format!("Adapter: {rest}"),
+            kind: NodeKind::External,
+            group: Some(String::from("effects")),
+        }
+    } else {
+        Node {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            kind: NodeKind::Step,
+            group: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

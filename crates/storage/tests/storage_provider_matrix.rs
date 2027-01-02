@@ -140,3 +140,54 @@ async fn a03_memory_provider_verifies_receipts_ttl_outbox_timers_and_explicit_vo
             .is_empty()
     );
 }
+
+#[test]
+fn k01_distributed_kv_contract_covers_all_operations_counterexamples_and_atomicity_boundaries() {
+    use std::hint::black_box;
+
+    use relega_storage::{
+        DISTRIBUTED_KV_CONTRACT, KvAtomicityScope, KvConsistencyModel, KvCursorPolicy,
+        KvTtlClockModel,
+    };
+
+    let contract = black_box(&DISTRIBUTED_KV_CONTRACT);
+    assert_eq!(contract.consistency, KvConsistencyModel::LinearizableQuorum);
+    assert_eq!(
+        contract.ttl_clock,
+        KvTtlClockModel::ReplicatedMonotonicLogicalMs
+    );
+    assert_eq!(
+        contract.cursor_policy,
+        KvCursorPolicy::OpaqueKeyAndEpochResumeOrInvalidate
+    );
+    assert!(contract.monotonic_version_across_delete);
+    assert!(!contract.quorum_loss_behavior.is_empty());
+
+    let ops = contract.operations;
+    assert!(ops.len() >= 6);
+    for op in ops {
+        assert!(!op.operation.is_empty());
+        assert!(
+            !op.expected_outcome.is_empty(),
+            "missing outcome for {}",
+            op.operation
+        );
+        assert!(
+            !op.counterexample.is_empty(),
+            "missing counterexample for {}",
+            op.operation
+        );
+    }
+    assert!(
+        ops.iter()
+            .any(|o| o.atomicity == KvAtomicityScope::SingleKeyAtomic)
+    );
+    assert!(
+        ops.iter()
+            .any(|o| o.atomicity == KvAtomicityScope::MultiKeyNonTransactionalScan)
+    );
+    assert!(
+        ops.iter()
+            .any(|o| o.atomicity == KvAtomicityScope::MultiKeyTransactionUnsupported)
+    );
+}

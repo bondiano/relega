@@ -64,9 +64,10 @@ pub use file_cache::{
     CachedFileEntry, FileIdCache, FileIdCacheConfig, FileIdCacheKey, MediaCacheKey, sha256_hex,
 };
 pub use kv::{
-    BackendErrorKind, CasExpected, CasOutcome, DynKeyValueStore, FaultSchedule, FaultyStore,
-    KeyValueStore, MemoryStore, NamespacedStore, ScanPage, StorageError, StoredValue, Version,
-    validate_table_name,
+    BackendErrorKind, CasExpected, CasOutcome, DISTRIBUTED_KV_CONTRACT, DistributedKvContract,
+    DynKeyValueStore, FaultSchedule, FaultyStore, KeyValueStore, KvAtomicityScope,
+    KvConsistencyModel, KvCursorPolicy, KvOperationContract, KvTtlClockModel, MemoryStore,
+    NamespacedStore, ScanPage, StorageError, StoredValue, Version, validate_table_name,
 };
 pub use schedule::{
     AdmitDueReport, AdvancePlan, DueOccurrence, KvScheduleStore, LatePolicy, MissedRunPolicy,

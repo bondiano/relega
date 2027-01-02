@@ -56,6 +56,10 @@ name = "dialog_snapshots"
 required-features = ["dialog"]
 
 [[test]]
+name = "app_architecture_graph"
+required-features = ["dialog"]
+
+[[test]]
 name = "discord_conversation"
 required-features = ["discord"]
 

@@ -112,3 +112,7 @@ What it verifies on real on-disk `SqliteDurableHost`:
 | **Slack** | Native (`chat.update` / `chat.delete`) | `ExplicitStatus` | 100 MiB, 12 h TTL, active-access re-fetch check | Supported | Unsupported generically (dropped via `EphemeralSignalBus`) |
 | **WhatsApp** | Unsupported | `ExplicitStatus` (`UnsupportedOperation`) | 10 MiB default policy | Supported | Unsupported |
 | **Matrix** | Native (`m.replace` / redaction) | `ExplicitStatus` | 10 MiB default policy | Supported | Supported |
+
+### Candidate `0.5.0` Embedding & Pilot Report (`R09`)
+
+See [docs/architecture/pilot-050-report.md](../../docs/architecture/pilot-050-report.md) for the factual candidate `0.5.0` integration rehearsal (`SupportDesk` public API vs legacy bridge) and the current status of the 5-team / 14-day external pilot.

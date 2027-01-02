@@ -914,3 +914,121 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<DynKeyValueStore>();
 };
+
+// ============================================================================
+// K01: Formal Distributed Key-Value Store Contract Specification
+// ============================================================================
+
+/// Atomicity scope declared for a distributed KV operation (`K01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KvAtomicityScope {
+    /// Atomic and linearizable within the single shard owning the target key.
+    SingleKeyAtomic,
+    /// Multi-key read-only pagination across shards; NOT a cross-key snapshot transaction.
+    MultiKeyNonTransactionalScan,
+    /// Multi-key atomic transactions are explicitly outside the `KeyValueStore` contract.
+    MultiKeyTransactionUnsupported,
+}
+
+/// Consistency guarantee for reads and writes on a distributed KV shard (`K01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KvConsistencyModel {
+    /// Linearizable quorum read (`ReadIndex`) and quorum write (Multi-Paxos majority commit).
+    LinearizableQuorum,
+}
+
+/// Clock model governing distributed key expiration (`TTL`) across failover and PITR (`K01`, `K04`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KvTtlClockModel {
+    /// Logical monotonic leader timestamp (`max(local_wall_ms, prev_log_ts_ms)`) replicated
+    /// inside every committed log entry; bounded clock skew violations are surfaced explicitly.
+    ReplicatedMonotonicLogicalMs,
+}
+
+/// Policy governing opaque prefix-scan cursors across online shard `split` / `merge` (`K01`, `K05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KvCursorPolicy {
+    /// Opaque base64/JSON token carrying `(last_returned_key, prefix, topology_epoch)`.
+    /// On split/merge, the next page either resumes deterministically strictly after
+    /// `last_returned_key` across the updated routing table OR returns an explicit
+    /// `CursorInvalidated` error — silent truncation is strictly forbidden.
+    OpaqueKeyAndEpochResumeOrInvalidate,
+}
+
+/// Formal specification entry for one distributed [`KeyValueStore`] operation (`K01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvOperationContract {
+    /// Method name on [`KeyValueStore`].
+    pub operation: &'static str,
+    /// Atomicity boundary separating single-key ops from multi-key scans/transactions.
+    pub atomicity: KvAtomicityScope,
+    /// Verifiable expected outcome under normal quorum operation.
+    pub expected_outcome: &'static str,
+    /// Concrete failure / forbidden counterexample that conformance and linearizability tests enforce.
+    pub counterexample: &'static str,
+}
+
+/// Complete formal contract for distributed [`KeyValueStore`] implementations (`K01` -> `K02..K07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistributedKvContract {
+    /// Consistency model for single-key operations.
+    pub consistency: KvConsistencyModel,
+    /// Clock model for distributed TTL evaluation.
+    pub ttl_clock: KvTtlClockModel,
+    /// Opaque cursor and topology-change invalidation rule.
+    pub cursor_policy: KvCursorPolicy,
+    /// Whether versions strictly increase across `delete` + recreate (never reset to `Version(1)`).
+    pub monotonic_version_across_delete: bool,
+    /// Behavior when a shard loses majority quorum.
+    pub quorum_loss_behavior: &'static str,
+    /// Per-operation verifiable outcomes and counterexamples.
+    pub operations: &'static [KvOperationContract],
+}
+
+/// Canonical Relega `0.5.0` distributed KV contract (`K01`), documented in
+/// `docs/architecture/distributed-kv-contract.md` and enforced by `K02`–`K06`.
+pub const DISTRIBUTED_KV_CONTRACT: DistributedKvContract = DistributedKvContract {
+    consistency: KvConsistencyModel::LinearizableQuorum,
+    ttl_clock: KvTtlClockModel::ReplicatedMonotonicLogicalMs,
+    cursor_policy: KvCursorPolicy::OpaqueKeyAndEpochResumeOrInvalidate,
+    monotonic_version_across_delete: true,
+    quorum_loss_behavior: "Return StorageError::Backend(Unavailable) or timeout; never return Ok(_) or stale uncommitted writes without majority quorum",
+    operations: &[
+        KvOperationContract {
+            operation: "get / get_versioned",
+            atomicity: KvAtomicityScope::SingleKeyAtomic,
+            expected_outcome: "Linearizable ReadIndex returns latest committed value & Version (or None if absent/expired at replicated logical clock)",
+            counterexample: "Stale follower or deposed leader returning a pre-write or already-expired value after quorum commit",
+        },
+        KvOperationContract {
+            operation: "set (with optional TTL)",
+            atomicity: KvAtomicityScope::SingleKeyAtomic,
+            expected_outcome: "Commits via shard Multi-Paxos quorum, assigns strictly greater Version (even after prior delete), and stores logical expires_at_ms",
+            counterexample: "Version resetting to Version(1) after delete+recreate or returning Ok without quorum fsync",
+        },
+        KvOperationContract {
+            operation: "delete / compare_and_delete",
+            atomicity: KvAtomicityScope::SingleKeyAtomic,
+            expected_outcome: "Removes live key via quorum commit while retaining version tombstone so subsequent recreate receives Version(prev + 1); CAD checks exact Version",
+            counterexample: "Stale CAD with pre-update Version deleting a newer value or erasing version monotonicity",
+        },
+        KvOperationContract {
+            operation: "compare_and_set",
+            atomicity: KvAtomicityScope::SingleKeyAtomic,
+            expected_outcome: "At most one concurrent CAS for the same CasExpected succeeds; losers receive CasOutcome::Conflict without mutating value or version",
+            counterexample: "Two concurrent CAS operations with the same Version(v) both returning CasOutcome::Updated",
+        },
+        KvOperationContract {
+            operation: "scan (prefix pagination)",
+            atomicity: KvAtomicityScope::MultiKeyNonTransactionalScan,
+            expected_outcome: "Returns all live keys matching prefix across shard ranges using opaque cursor; split/merge resumes cleanly after last_key or returns explicit invalidation",
+            counterexample: "Silent truncation or skipped shard range when a shard splits/merges mid-pagination",
+        },
+        KvOperationContract {
+            operation: "multi_key_transaction",
+            atomicity: KvAtomicityScope::MultiKeyTransactionUnsupported,
+            expected_outcome: "Explicitly out of scope for KeyValueStore; cross-key atomicity belongs to single-aggregate ownership or durable sagas (X08)",
+            counterexample: "Silently executing non-atomic two-key writes across shards while claiming transactional isolation",
+        },
+    ],
+};

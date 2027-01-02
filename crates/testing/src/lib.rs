@@ -17,6 +17,7 @@
 
 #[cfg(feature = "agent")]
 pub mod agent;
+pub mod boundary;
 mod check;
 mod conversation;
 #[cfg(feature = "dialog")]
