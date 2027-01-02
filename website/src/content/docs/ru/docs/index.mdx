@@ -47,7 +47,19 @@ Relega — Rust-фреймворк для **акторов с состояние
 
 <a id="quick-start"></a>
 
-## Быстрый старт и Telegram-боты
+## Пять путей быстрого старта и статус возможностей
+
+Начните с единого CLI (`relega new`) или выберите отдельный маршрут под свою задачу. Каждый стартер собирается и проходит тесты со всеми бэкендами (`--storage memory|sqlite|postgres|redis`).
+
+| Направление | Команда запуска | Руководство | Статус (0.4 / main против плана 0.5.0) |
+| --- | --- | --- | --- |
+| **Telegram** | `relega new --template telegram --storage sqlite my-tg-bot` | [Руководство Telegram](/relega/ru/docs/telegram-guide/) | **Доступно** (Bot API 10.5, DSL, FIFO, webhook/polling) · *В плане 0.5*: контроль схемы API и бенчмарки под сбоями |
+| **Discord** | `relega new --template discord --storage sqlite my-dc-bot` | [Руководство Discord](/relega/ru/docs/discord-guide/) | **Доступно** (без зависимостей Telegram, Gateway, Ed25519 HTTP, Components V2) · *В плане 0.5*: стенды против Poise/Twilight |
+| **Мультичат (Omni)** | `relega new --template omni --storage sqlite my-omni-bot` | [Руководство Omni](/relega/ru/docs/omni-channel/) | **Доступно** (Telegram/Discord/Slack/Web, `/link`, `PushReport`, `SharedCase`) · *В плане 0.5*: очереди адресатов RBAC и 3-узловая поддержка |
+| **Акторы и кластер** | `relega new --template agent --storage sqlite my-actor-app` | [Руководство по кластеру](/relega/ru/docs/cluster/) | **Доступно** (`Aggregate`, `DurableHost`, Multi-Slot Paxos + mTLS) · *В плане 0.5*: миграция SQLite→кластер и экспериментальный распределённый KV |
+| **Архитектура и курсы** | `cargo test --locked -p relega-core --test domain_contracts` | [Атлас](/relega/ru/atlas/) · [Курсы](/relega/ru/course/) | **Доступно** (4-слойный Атлас, 3 интерактивных курса, WASM Observer) · *В плане 0.5*: проверка границ домена и экспорт Rust-теста из Observer |
+
+### Минимальный эхо-бот для Telegram
 
 Чтобы проверить маршрутизацию и ответы без токена бота, выполните команду в корне репозитория. Тесты используют имитацию клиента Telegram.
 

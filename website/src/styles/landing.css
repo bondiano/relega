@@ -1472,3 +1472,176 @@ body.relega-landing {
     transition: opacity 150ms linear;
   }
 }
+
+/* ── R08: Five-Path Quickstart Router & Availability Ledger ─────────────── */
+
+.quickstart-tracks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 1.1rem;
+  margin-bottom: 2rem;
+}
+
+.quickstart-track-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1.15rem 1.2rem;
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 8px;
+  background: var(--relega-surface, #fffdf8);
+}
+
+:root[data-theme='dark'] .quickstart-track-card {
+  background: #1b1e26;
+  border-color: #363c4a;
+}
+
+.quickstart-track-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.quickstart-track-num {
+  font-family: var(--relega-font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--relega-brass);
+}
+
+.quickstart-status-badge,
+.quickstart-table-badge {
+  display: inline-block;
+  font-family: var(--relega-font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--relega-line-strong);
+}
+
+.quickstart-status-badge--available {
+  background: rgba(34, 139, 94, 0.12);
+  border-color: rgba(34, 139, 94, 0.45);
+  color: #166534;
+}
+
+:root[data-theme='dark'] .quickstart-status-badge--available {
+  color: #86efac;
+}
+
+.quickstart-status-badge--planned {
+  background: rgba(207, 132, 32, 0.12);
+  border-color: rgba(207, 132, 32, 0.45);
+  color: #92400e;
+}
+
+:root[data-theme='dark'] .quickstart-status-badge--planned {
+  color: #fcd34d;
+}
+
+.quickstart-track-card h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.quickstart-track-card p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--relega-muted);
+}
+
+.quickstart-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--relega-line);
+  background: rgba(20, 22, 28, 0.05);
+  overflow-x: auto;
+}
+
+:root[data-theme='dark'] .quickstart-cmd-row {
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.quickstart-cmd-row code {
+  font-family: var(--relega-font-mono);
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+
+.quickstart-copy-btn {
+  flex-shrink: 0;
+  font-family: var(--relega-font-mono);
+  font-size: 0.7rem;
+  padding: 0.2rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid var(--relega-line-strong);
+  background: transparent;
+  color: var(--relega-text);
+  cursor: pointer;
+}
+
+.quickstart-planned-note {
+  font-size: 0.78rem !important;
+  padding-top: 0.2rem;
+  border-top: 1px dashed var(--relega-line);
+}
+
+.quickstart-track-links {
+  margin-top: auto;
+  padding-top: 0.35rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.quickstart-secondary-link {
+  font-size: 0.82rem;
+  color: var(--relega-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.quickstart-status-matrix h3 {
+  margin: 0 0 0.85rem;
+  font-size: 1.02rem;
+}
+
+.quickstart-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--relega-line-strong);
+  border-radius: 8px;
+}
+
+.quickstart-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+  background: var(--relega-surface, #fffdf8);
+}
+
+:root[data-theme='dark'] .quickstart-table {
+  background: #1b1e26;
+}
+
+.quickstart-table th,
+.quickstart-table td {
+  text-align: left;
+  padding: 0.7rem 0.85rem;
+  border-bottom: 1px solid var(--relega-line);
+  vertical-align: top;
+}
+
+.quickstart-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+

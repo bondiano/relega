@@ -43,6 +43,28 @@ export interface CoursePreviewItem {
   concept: string;
 }
 
+export interface QuickstartTrack {
+  id: string;
+  num: string;
+  title: string;
+  status: 'available' | 'partial';
+  statusLabel: string;
+  summary: string;
+  command: string;
+  primaryHref: string;
+  primaryLabel: string;
+  secondaryHref: string;
+  secondaryLabel: string;
+  plannedNote?: string;
+}
+
+export interface RoadmapStatusRow {
+  area: string;
+  availableNow: string;
+  plannedNext: string;
+  statusBadge: string;
+}
+
 export interface LandingCopy {
   metaTitle: string;
   metaDescription: string;
@@ -67,6 +89,18 @@ export interface LandingCopy {
     href: string;
     icon: 'bots' | 'ledger' | 'course';
   }>;
+  quickstarts: {
+    plateCode: string;
+    title: string;
+    lead: string;
+    tracks: QuickstartTrack[];
+    matrixTitle: string;
+    colArea: string;
+    colAvailable: string;
+    colPlanned: string;
+    colStatus: string;
+    rows: RoadmapStatusRow[];
+  };
   stops: {
     channels: {
       plateCode: string;
@@ -419,6 +453,120 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
         icon: 'course',
       },
     ],
+    quickstarts: {
+      plateCode: 'TRACKS · ПЯТЬ ПУТЕЙ БЫСТРОГО СТАРТА',
+      title: 'Единый вход в Relega и пять независимых стартовых маршрутов',
+      lead: 'Выберите только нужный слой: нативный Telegram или Discord без лишних зависимостей, омниканальный мультичат, распределённые акторы или интерактивную архитектуру.',
+      tracks: [
+        {
+          id: 'telegram',
+          num: '01',
+          title: 'Telegram SDK',
+          status: 'available',
+          statusLabel: 'Доступно',
+          summary: 'Нативный Bot API 10.5, типобезопасный DSL, стриминг черновиков LLM и початные FIFO-акторы.',
+          command: 'relega new --template telegram --storage sqlite my-tg-bot',
+          primaryHref: '/ru/docs/telegram-guide/',
+          primaryLabel: 'Руководство Telegram',
+          secondaryHref: '/ru/docs/dsl/',
+          secondaryLabel: 'DSL и диалоги',
+          plannedNote: 'В плане 0.5: регулярный контроль схемы Bot API и сравнительные бенчмарки под сбоями.',
+        },
+        {
+          id: 'discord',
+          num: '02',
+          title: 'Discord SDK',
+          status: 'available',
+          statusLabel: 'Доступно',
+          summary: 'Нативный Gateway, HTTP Interactions (Ed25519), Components/Modals V2 и авто-defer без зависимостей Telegram.',
+          command: 'relega new --template discord --storage sqlite my-dc-bot',
+          primaryHref: '/ru/docs/discord-guide/',
+          primaryLabel: 'Руководство Discord',
+          secondaryHref: '/ru/docs/discord-dsl/',
+          secondaryLabel: 'Discord DSL',
+          plannedNote: 'В плане 0.5: стенды сравнения Gateway/HTTP против Poise/Twilight и контроль OpenAPI.',
+        },
+        {
+          id: 'multichat',
+          num: '03',
+          title: 'Мультичат (Omni)',
+          status: 'partial',
+          statusLabel: 'База доступна · 0.5 в работе',
+          summary: 'Единый OmniActor для Telegram, Discord, Slack и Web с `/link <code>` и моделью обращений (`OmniKey::SharedCase`).',
+          command: 'relega new --template omni --storage sqlite my-omni-bot',
+          primaryHref: '/ru/docs/omni-channel/',
+          primaryLabel: 'Руководство Omni',
+          secondaryHref: '/ru/docs/#quick-start',
+          secondaryLabel: 'Матрица стартеров',
+          plannedNote: 'В плане 0.5: отдельные очереди адресатов, треды Discord, доставка в Observer и 3-узловой кластер поддержки.',
+        },
+        {
+          id: 'actors',
+          num: '04',
+          title: 'Акторы и кластер',
+          status: 'partial',
+          statusLabel: 'Кластер готов · KV 0.5 в работе',
+          summary: 'Чистые агрегаты `decide → evolve`, двутранзакционный `DurableHost` (SQLite/Postgres/Redis) и Multi-Slot Paxos.',
+          command: 'relega new --template agent --storage sqlite my-actor-app',
+          primaryHref: '/ru/docs/cluster/',
+          primaryLabel: 'Кластер и репликация',
+          secondaryHref: '/ru/docs/storage/',
+          secondaryLabel: 'Хранилища и DurableHost',
+          plannedNote: 'В плане 0.5: выбор хранилища по сущности, миграция SQLite → кластер и экспериментальный распределённый KV.',
+        },
+        {
+          id: 'architecture',
+          num: '05',
+          title: 'Архитектура и практикум',
+          status: 'partial',
+          statusLabel: 'Атлас и курсы доступны · 0.5 в работе',
+          summary: '4-слойный Atlas, 3 интерактивных курса (акторы, CRDT/Paxos, WASM Observer) и контракты примеров.',
+          command: 'cargo test --locked -p relega-core --test domain_contracts',
+          primaryHref: '/ru/atlas/',
+          primaryLabel: 'Открыть Атлас',
+          secondaryHref: '/ru/course/',
+          secondaryLabel: 'Интерактивные курсы',
+          plannedNote: 'В плане 0.5: проверка границ домена для внешних проектов и генерация Rust-теста из Observer.',
+        },
+      ],
+      matrixTitle: 'Статус возможностей: доступно сейчас vs. в плане 0.5.0',
+      colArea: 'Направление',
+      colAvailable: 'Доступно сейчас (0.4 / main)',
+      colPlanned: 'В плане 0.5.0',
+      colStatus: 'Статус',
+      rows: [
+        {
+          area: 'Стартеры CLI и SDK',
+          availableNow: 'Матрица 4×4 (`telegram`/`discord`/`omni`/`agent` × `memory`/`sqlite`/`postgres`/`redis`), проверка HITL после рестарта',
+          plannedNext: 'Синхронизация публикации 0.5.0, разведение `stable` и `next`, миграции с teloxide/Poise',
+          statusBadge: 'Доступно',
+        },
+        {
+          area: 'Нативные Telegram и Discord',
+          availableNow: 'Типизированные DSL, постоянное время проверки webhook / Ed25519, auto-defer, offline `conversation()`',
+          plannedNext: 'Регулярный контроль схем Bot API/Discord OpenAPI, стенды скорости с инъекцией сбоев',
+          statusBadge: 'Доступно + 0.5',
+        },
+        {
+          area: 'Мультичат поддержки',
+          availableNow: 'Адаптеры Telegram/Discord/Slack/Web, `/link`, квитанции `PushReport`, модель `ConversationDirectory`',
+          plannedNext: 'Очереди адресатов с RBAC, веб-история с курсорами, правки/вложения, 3-узловая приёмка',
+          statusBadge: 'В плане 0.5',
+        },
+        {
+          area: 'Акторы, кластер и KV',
+          availableNow: 'Paxos + mTLS + Joint Consensus + Wire v3↔v4 + streaming snapshot + TLA+/DST/Linux Jepsen',
+          plannedNext: 'Пример резервирования без чатов, перехват таймеров, миграция SQLite→кластер, распределённый KV',
+          statusBadge: 'Ядро готово · KV 0.5',
+        },
+        {
+          area: 'Архитектура и Observer',
+          availableNow: 'Контракты двух примеров (`domain_contracts`), Atlas, WASM Observer и 3 трека курсов',
+          plannedNext: 'Проверка границ домена в CI, экспорт инцидента и генерация Rust-теста из Observer',
+          statusBadge: 'База готова · 0.5',
+        },
+      ],
+    },
     stops: {
       channels: {
         plateCode: 'PLATE 01 · ПРИКЛАДНЫЕ КАНАЛЫ И LLM',
@@ -683,6 +831,120 @@ export const LANDING_COPY: Record<Locale, LandingCopy> = {
         icon: 'course',
       },
     ],
+    quickstarts: {
+      plateCode: 'TRACKS · FIVE QUICKSTART PATHS',
+      title: 'One entry into Relega, five focused quickstart paths',
+      lead: 'Pick only the layer you need: native Telegram or Discord with isolated dependency trees, omnichannel support, distributed actors, or the interactive architecture labs.',
+      tracks: [
+        {
+          id: 'telegram',
+          num: '01',
+          title: 'Telegram SDK',
+          status: 'available',
+          statusLabel: 'Available',
+          summary: 'Native Bot API 10.5, compile-time DSLs, LLM draft streaming, and per-chat FIFO actors.',
+          command: 'relega new --template telegram --storage sqlite my-tg-bot',
+          primaryHref: '/docs/telegram-guide/',
+          primaryLabel: 'Telegram Guide',
+          secondaryHref: '/docs/dsl/',
+          secondaryLabel: 'DSLs & Dialogs',
+          plannedNote: 'Planned 0.5: periodic Bot API coverage watch and fault-injected comparative benchmarks.',
+        },
+        {
+          id: 'discord',
+          num: '02',
+          title: 'Discord SDK',
+          status: 'available',
+          statusLabel: 'Available',
+          summary: 'Native Gateway, Ed25519 HTTP Interactions, Components/Modals V2, and auto-defer with zero Telegram deps.',
+          command: 'relega new --template discord --storage sqlite my-dc-bot',
+          primaryHref: '/docs/discord-guide/',
+          primaryLabel: 'Discord Guide',
+          secondaryHref: '/docs/discord-dsl/',
+          secondaryLabel: 'Discord DSL',
+          plannedNote: 'Planned 0.5: Gateway/HTTP benchmarks vs Poise/Twilight and periodic OpenAPI diff watch.',
+        },
+        {
+          id: 'multichat',
+          num: '03',
+          title: 'Multichat (Omni)',
+          status: 'partial',
+          statusLabel: 'Core Available · 0.5 In Progress',
+          summary: 'Shared OmniActor across Telegram, Discord, Slack, and Web with `/link <code>` and `OmniKey::SharedCase`.',
+          command: 'relega new --template omni --storage sqlite my-omni-bot',
+          primaryHref: '/docs/omni-channel/',
+          primaryLabel: 'Omni Guide',
+          secondaryHref: '/docs/#quick-start',
+          secondaryLabel: 'Starter Matrix',
+          plannedNote: 'Planned 0.5: per-recipient isolated queues, Discord threads, Observer delivery view, and 3-node cluster support.',
+        },
+        {
+          id: 'actors',
+          num: '04',
+          title: 'Actors & Cluster',
+          status: 'partial',
+          statusLabel: 'Cluster Ready · KV Planned 0.5',
+          summary: 'Pure `decide → evolve` aggregates, two-transaction `DurableHost` (SQLite/Postgres/Redis), and Multi-Slot Paxos.',
+          command: 'relega new --template agent --storage sqlite my-actor-app',
+          primaryHref: '/docs/cluster/',
+          primaryLabel: 'Cluster & Consensus',
+          secondaryHref: '/docs/storage/',
+          secondaryLabel: 'Storage & DurableHost',
+          plannedNote: 'Planned 0.5: per-entity storage routing, SQLite → cluster migration, and experimental distributed KV.',
+        },
+        {
+          id: 'architecture',
+          num: '05',
+          title: 'Architecture & Labs',
+          status: 'partial',
+          statusLabel: 'Atlas & Courses Live · 0.5 Tools Planned',
+          summary: '4-layer Atlas, 3 interactive courses (Actors, CRDT/Paxos, WASM Observer), and executable domain contracts.',
+          command: 'cargo test --locked -p relega-core --test domain_contracts',
+          primaryHref: '/atlas/',
+          primaryLabel: 'Open Atlas',
+          secondaryHref: '/course/',
+          secondaryLabel: 'Interactive Courses',
+          plannedNote: 'Planned 0.5: external-project domain boundary checker and standalone Rust test export from Observer.',
+        },
+      ],
+      matrixTitle: 'Capability status: available now vs. planned for 0.5.0',
+      colArea: 'Track',
+      colAvailable: 'Available now (0.4 / main)',
+      colPlanned: 'Planned for 0.5.0',
+      colStatus: 'Status',
+      rows: [
+        {
+          area: 'CLI Starters & Setup',
+          availableNow: 'Verified 4×4 starter matrix (`telegram`/`discord`/`omni`/`agent` × `memory`/`sqlite`/`postgres`/`redis`) and HITL restart recovery in Inspect',
+          plannedNext: 'Unified 0.5.0 publish order, `stable`/`next` install split, runnable teloxide/Poise migration guides',
+          statusBadge: 'Available',
+        },
+        {
+          area: 'Native Telegram & Discord',
+          availableNow: 'Compile-time DSLs, constant-time webhook / Ed25519 verification, auto-defer, offline `conversation()` tests',
+          plannedNext: 'Scheduled Bot API & Discord OpenAPI coverage watches, fault-injected comparative benchmarks',
+          statusBadge: 'Available + 0.5',
+        },
+        {
+          area: 'Support Multichat',
+          availableNow: 'Telegram/Discord/Slack/Web adapters, `/link`, per-recipient `PushReport`, `ConversationDirectory` model',
+          plannedNext: 'Per-recipient RBAC queues, cursor Web history, versioned edits/attachments, 3-node acceptance',
+          statusBadge: 'Planned 0.5',
+        },
+        {
+          area: 'Actors, Cluster & KV',
+          availableNow: 'Paxos + mTLS + Joint Consensus + Wire v3↔v4 + streaming snapshots + TLA+/DST/Linux Jepsen',
+          plannedNext: 'Chat-free reservation actor, timer takeover, SQLite → cluster migration, experimental distributed KV',
+          statusBadge: 'Core Ready · KV 0.5',
+        },
+        {
+          area: 'Architecture & Observer',
+          availableNow: 'Executable contracts for both examples (`domain_contracts`), Atlas, WASM Observer, and 3 course tracks',
+          plannedNext: 'CI domain boundary checker for external apps, redacted incident reproducer export, Observer Rust test generator',
+          statusBadge: 'Base Ready · 0.5',
+        },
+      ],
+    },
     stops: {
       channels: {
         plateCode: 'PLATE 01 · APPLIED CHANNELS & LLM',

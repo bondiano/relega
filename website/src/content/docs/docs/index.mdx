@@ -47,7 +47,19 @@ Relega is a Rust framework for **stateful actors**. A mailbox processes events i
 
 <a id="quick-start"></a>
 
-## Getting started & Telegram bots
+## Five Quickstart Paths & Capability Status
+
+Start from the unified CLI (`relega new`) or jump directly to the track matching your workload. Every starter below compiles and tests offline with `--storage memory|sqlite|postgres|redis`.
+
+| Track | Runnable Starter / Command | Guide | Status (0.4 / main vs. Planned 0.5.0) |
+| --- | --- | --- | --- |
+| **Telegram** | `relega new --template telegram --storage sqlite my-tg-bot` | [Telegram Guide](/relega/docs/telegram-guide/) | **Available** (Bot API 10.5, DSL, FIFO, webhook/polling) · *Planned 0.5*: API watch & fault benchmarks |
+| **Discord** | `relega new --template discord --storage sqlite my-dc-bot` | [Discord Guide](/relega/docs/discord-guide/) | **Available** (zero Telegram deps, Gateway, Ed25519 HTTP, Components V2) · *Planned 0.5*: Poise/Twilight benchmarks |
+| **Multichat (Omni)** | `relega new --template omni --storage sqlite my-omni-bot` | [Omni-Channel Guide](/relega/docs/omni-channel/) | **Available** (Telegram/Discord/Slack/Web, `/link`, `PushReport`, `SharedCase`) · *Planned 0.5*: per-recipient RBAC queues & 3-node support |
+| **Actors & Cluster** | `relega new --template agent --storage sqlite my-actor-app` | [Cluster Guide](/relega/docs/cluster/) | **Available** (`Aggregate`, `DurableHost`, Multi-Slot Paxos + mTLS) · *Planned 0.5*: SQLite→cluster migration & experimental distributed KV |
+| **Architecture & Labs** | `cargo test --locked -p relega-core --test domain_contracts` | [Atlas](/relega/atlas/) · [Courses](/relega/course/) | **Available** (4-layer Atlas, 3 interactive courses, WASM Observer) · *Planned 0.5*: external domain boundary checker & Observer Rust test export |
+
+### Minimal Telegram echo bot
 
 To try the routing and reply examples without a bot token, run the following command at the repository root. The tests use a mock Telegram client.
 

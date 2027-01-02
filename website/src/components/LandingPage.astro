@@ -205,6 +205,93 @@ const heroHighlightedTabs = await Promise.all(
         }
       </nav>
 
+      <!-- QUICKSTART ROUTER: Five Focused Entry Paths + Available vs. Planned Status (R08) -->
+      <section class="dossier-band dossier-band--limestone" id="quickstarts" aria-labelledby="h-quickstarts">
+        <div class="dossier-inner">
+          <div class="dossier-head">
+            <h2 id="h-quickstarts">{copy.quickstarts.title}</h2>
+            <p>{copy.quickstarts.lead}</p>
+          </div>
+
+          <div class="quickstart-tracks-grid">
+            {
+              copy.quickstarts.tracks.map((track) => (
+                <article class="quickstart-track-card">
+                  <div class="quickstart-track-top">
+                    <span class="quickstart-track-num">{track.num}</span>
+                    <span
+                      class:list={[
+                        'quickstart-status-badge',
+                        track.status === 'available'
+                          ? 'quickstart-status-badge--available'
+                          : 'quickstart-status-badge--planned',
+                      ]}
+                    >
+                      {track.statusLabel}
+                    </span>
+                  </div>
+                  <h3>{track.title}</h3>
+                  <p set:html={formatRichText(track.summary)} />
+                  <div class="quickstart-cmd-row">
+                    <code>{track.command}</code>
+                    <button
+                      type="button"
+                      class="quickstart-copy-btn"
+                      data-copy-code={track.command}
+                      data-copy-label={copy.copyLabel}
+                      data-copied-label={copy.copiedLabel}
+                      aria-label={`${copy.copyLabel}: ${track.title}`}
+                    >
+                      <span>{copy.copyLabel}</span>
+                    </button>
+                  </div>
+                  {track.plannedNote && (
+                    <p class="quickstart-planned-note">{track.plannedNote}</p>
+                  )}
+                  <div class="quickstart-track-links">
+                    <a class="inline-action-link" href={withBase(track.primaryHref)}>
+                      <span>{track.primaryLabel}</span>
+                      <span aria-hidden="true">→</span>
+                    </a>
+                    <a class="quickstart-secondary-link" href={withBase(track.secondaryHref)}>
+                      {track.secondaryLabel}
+                    </a>
+                  </div>
+                </article>
+              ))
+            }
+          </div>
+
+          <div class="quickstart-status-matrix">
+            <h3>{copy.quickstarts.matrixTitle}</h3>
+            <div class="quickstart-table-wrap">
+              <table class="quickstart-table">
+                <thead>
+                  <tr>
+                    <th>{copy.quickstarts.colArea}</th>
+                    <th>{copy.quickstarts.colAvailable}</th>
+                    <th>{copy.quickstarts.colPlanned}</th>
+                    <th>{copy.quickstarts.colStatus}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {
+                    copy.quickstarts.rows.map((row) => (
+                      <tr>
+                        <td><strong>{row.area}</strong></td>
+                        <td set:html={formatRichText(row.availableNow)} />
+                        <td set:html={formatRichText(row.plannedNext)} />
+                        <td><span class="quickstart-table-badge">{row.statusBadge}</span></td>
+                      </tr>
+                    ))
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- PLATE 01: Applied Channels & LLM Streaming Bots -->
       <section class="dossier-band dossier-band--sheet" id="stop-channels" aria-labelledby="h-channels">
         <div class="dossier-inner">
