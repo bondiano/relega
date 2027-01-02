@@ -4645,10 +4645,14 @@ async fn run_shard_opaque_applier(
                     meta.push((item.slot, item.outcome, item.active));
                 }
                 let last_slot = slot_cmds.last().map_or(0, |(s, _)| *s);
-                let apply_res = spawn_blocking(move || {
-                    apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds)
-                })
-                .await;
+                let apply_res = if engine.apply_is_nonblocking(shard, last_slot) {
+                    Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
+                } else {
+                    spawn_blocking(move || {
+                        apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds)
+                    })
+                    .await
+                };
                 applier_in_flight.fetch_sub(batch_len, Ordering::Relaxed);
 
                 match apply_res {
@@ -5570,9 +5574,9 @@ fn should_coalesce_small_batch(
     let fsync_us = node.disk_pool.ewma_fsync_us();
     if node.group_wal.is_none() {
         let delay = if fsync_us == 0 {
-            Duration::from_micros(200)
+            Duration::from_micros(80)
         } else {
-            Duration::from_micros((fsync_us / 2).clamp(180, SINGLE_SHARD_COALESCE_MAX_US))
+            Duration::from_micros((fsync_us / 4).clamp(60, SINGLE_SHARD_COALESCE_MAX_US))
         };
         driver
             .timers

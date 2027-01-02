@@ -123,6 +123,14 @@ pub trait OpaqueStateEngine: Send + Sync + fmt::Debug {
     /// Highest consensus log slot durably materialized for `shard`.
     fn applied_slot(&self, shard: usize) -> u64;
 
+    /// Whether applying up to `final_slot` on `shard` skips synchronous disk `fsync`
+    /// (for example `WalBackedCheckpoint` between periodic checkpoints) and can run inline
+    /// on the shard applier task without `spawn_blocking` pool handoff.
+    fn apply_is_nonblocking(&self, shard: usize, final_slot: u64) -> bool {
+        let _ = (shard, final_slot);
+        false
+    }
+
     /// Flush a durable storage checkpoint for `shard` before Paxos WAL compaction discards
     /// committed slots up to the returned `checkpointed_slot`.
     fn checkpoint(&self, shard: usize) -> Result<u64, String> {

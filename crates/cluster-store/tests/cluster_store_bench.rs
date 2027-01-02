@@ -428,9 +428,9 @@ async fn bench_0_durable_host_redb_baseline() {
         run_durable_host_redb_case("3v_1shard_c32_wal", &v3, 1, 32, 640, wal_backed).await;
     let _ = run_durable_host_redb_case("3v_16shards_c32_wal", &v3, 16, 32, 640, wal_backed).await;
     let (rps_3v_16s_c128, ..) =
-        run_durable_host_redb_case("3v_16shards_c128_wal", &v3, 16, 128, 1_024, wal_backed).await;
+        run_durable_host_redb_case("3v_16shards_c128_wal", &v3, 16, 128, 2_048, wal_backed).await;
     let (rps_3v_64s_c256, ..) =
-        run_durable_host_redb_case("3v_64shards_c256_wal", &v3, 64, 256, 1_280, wal_backed).await;
+        run_durable_host_redb_case("3v_64shards_c256_wal", &v3, 64, 256, 4_096, wal_backed).await;
     let _ = run_durable_host_redb_case("5v_1shard_c32_wal", &v5, 1, 32, 512, wal_backed).await;
     let _ = run_durable_host_redb_case("5v_16shards_c128_wal", &v5, 16, 128, 768, wal_backed).await;
 
@@ -512,17 +512,18 @@ async fn bench_2_multi_voter_write_contention() {
         .expect("warmup");
     sleep(Duration::from_millis(25)).await;
 
-    let total_ops = 1_920_usize;
+    let total_ops = 3_840_usize;
+    let concurrency = 128_usize;
 
     // Single-voter control run.
-    let sem1 = Arc::new(Semaphore::new(32));
+    let sem1 = Arc::new(Semaphore::new(concurrency));
     let t1 = Instant::now();
     let mut h1 = Vec::with_capacity(total_ops);
     for i in 0..total_ops {
         let p = Arc::clone(&sem1).acquire_owned().await.expect("p");
         let n = nodes[0].clone();
         let id = i64::try_from(i + 100).expect("i64");
-        let key = ChatKey::entity(2, id % 256);
+        let key = ChatKey::entity(2, id % 512);
         h1.push(tokio::spawn(async move {
             let _p = p;
             let s = Instant::now();
@@ -543,14 +544,14 @@ async fn bench_2_multi_voter_write_contention() {
     let rps_1v = total_ops as f64 / e1.as_secs_f64();
 
     // All-3-voters concurrent run (leader forwarding active).
-    let sem3 = Arc::new(Semaphore::new(32));
+    let sem3 = Arc::new(Semaphore::new(concurrency));
     let t3 = Instant::now();
     let mut h3 = Vec::with_capacity(total_ops);
     for i in 0..total_ops {
         let p = Arc::clone(&sem3).acquire_owned().await.expect("p");
         let n = nodes[i % 3].clone();
         let id = i64::try_from(i + 10_000).expect("i64");
-        let key = ChatKey::entity(2, id % 256);
+        let key = ChatKey::entity(2, id % 512);
         h3.push(tokio::spawn(async move {
             let _p = p;
             let s = Instant::now();

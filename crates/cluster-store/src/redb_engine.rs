@@ -700,6 +700,10 @@ impl RedbShardStore {
 }
 
 impl OpaqueStateEngine for RedbShardStore {
+    fn apply_is_nonblocking(&self, shard: usize, final_slot: u64) -> bool {
+        !self.should_checkpoint_now(shard, final_slot)
+    }
+
     fn apply_batch(
         &self,
         shard: usize,
