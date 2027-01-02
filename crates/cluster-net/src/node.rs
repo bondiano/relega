@@ -6225,22 +6225,27 @@ fn drain_ready_proposals(
 }
 
 fn multi_shard_coalesce_timings(
-    target: usize,
+    local_leaders: usize,
     fsync_us: u64,
     fast_disk: bool,
 ) -> (Duration, Duration) {
-    let target_u64 = u64::try_from(target).unwrap_or(64);
-    let min_window = if target >= 32 {
-        // 64-shard waves spread 192 `redb` commits across ~6-9 ms on 4-vCPU hosts; keep the
-        // barrier ceiling wide enough for all shards to settle (early release still fires
-        // immediately once `settled_shards.len() >= target` and `min_linger` elapses).
+    let target_u64 = u64::try_from(local_leaders).unwrap_or(64);
+    let min_window = if fast_disk {
+        // Fast-fsync disks (Linux ext4/xfs fdatasync <2 ms): keep barrier deadlines
+        // proportional to real commit cost so sparse or hashed waves never sit idle for 9 ms.
+        if local_leaders >= 32 {
+            2_500
+        } else if local_leaders >= 16 {
+            1_800
+        } else {
+            target_u64.saturating_mul(100).clamp(800, 1_500)
+        }
+    } else if local_leaders >= 32 {
+        // Slow-fsync disks (macOS F_FULLFSYNC / cloud EBS): 64-shard waves spread 192 `redb`
+        // commits across ~6-9 ms; keep the barrier ceiling wide enough to share one sync.
         9_000
-    } else if target >= 16 {
-        // 16-shard waves run 48 concurrent `redb` commits; keep lockstep intact across 4-vCPU
-        // hosts while releasing early as soon as all 16 shards settle.
+    } else if local_leaders >= 16 {
         3_500
-    } else if fast_disk {
-        target_u64.saturating_mul(100).clamp(800, 1_800)
     } else {
         target_u64.saturating_mul(50).clamp(800, 2_500)
     };
@@ -6253,9 +6258,17 @@ fn multi_shard_coalesce_timings(
                 .clamp(min_window, MULTI_SHARD_BATCH_WINDOW_MAX_US),
         )
     };
-    let min_linger_floor = if target >= 32 {
+    let min_linger_floor = if fast_disk {
+        if local_leaders >= 32 {
+            900
+        } else if local_leaders >= 16 {
+            500
+        } else {
+            target_u64.saturating_mul(20).clamp(350, 800)
+        }
+    } else if local_leaders >= 32 {
         1_800
-    } else if target >= 16 {
+    } else if local_leaders >= 16 {
         700
     } else {
         target_u64.saturating_mul(20).clamp(350, 1_000)
@@ -6303,13 +6316,33 @@ fn should_coalesce_small_batch(
             .schedule_batch_flush_at(Instant::now() + delay);
         return true;
     }
-    let target = node
+    let hosted_shards = node
         .shards
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .len()
-        .clamp(2, 64);
-    let (window, min_linger) = multi_shard_coalesce_timings(target, fsync_us, fast_disk);
+        .len();
+    let local_leaders = {
+        let leaders = node
+            .known_leaders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mine = leaders
+            .values()
+            .filter(|&&leader_id| leader_id == node.worker.node)
+            .count();
+        if mine > 0 { mine } else { hosted_shards }
+    }
+    .clamp(2, 64);
+    // On fast-fsync disks (Linux fdatasync <2 ms), release at a 75% settled quorum so 1-2
+    // empty hashed shards never force a wave to sleep until the barrier ceiling; on slow-fsync
+    // disks (macOS F_FULLFSYNC / cloud EBS), hold for full local-leader lockstep so every shard
+    // shares a single expensive physical sync.
+    let target = if fast_disk {
+        (local_leaders.saturating_mul(3) / 4).clamp(2, local_leaders)
+    } else {
+        local_leaders
+    };
+    let (window, min_linger) = multi_shard_coalesce_timings(local_leaders, fsync_us, fast_disk);
     let is_settled =
         driver.in_flight.is_empty() && driver.applier_in_flight.load(Ordering::Relaxed) == 0;
     if let Some(mut ticket) = driver.batch_barrier {
