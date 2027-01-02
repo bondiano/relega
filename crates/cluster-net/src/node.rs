@@ -70,6 +70,7 @@ use crate::wire::{
 const TICK_MS: u64 = 25;
 const MAX_GROUP_COMMIT_BATCH: usize = 128;
 const BATCH_IMMEDIATE_THRESHOLD: usize = 32;
+const FAST_FSYNC_THRESHOLD_US: u64 = 2_000;
 const SINGLE_SHARD_COALESCE_MAX_US: u64 = 450;
 const SINGLE_SHARD_REMOTE_COALESCE_MIN_US: u64 = 250;
 const SINGLE_SHARD_REMOTE_COALESCE_MAX_US: u64 = 900;
@@ -4522,39 +4523,59 @@ async fn run_forward_batcher(
             }
         }
         let recent_burst = last_burst_at.is_some_and(|t| t.elapsed() < REMOTE_FORWARD_BURST_WINDOW);
+        let fast_disk = node.disk_pool.ewma_fsync_us() < FAST_FSYNC_THRESHOLD_US;
         if batch.len() < MAX_FORWARD_BATCH
             && batch_bytes < MAX_FORWARD_BATCH_BYTES
             && (in_flight.load(Ordering::Relaxed) > 0 || recent_burst)
         {
-            let due = Instant::now() + Duration::from_micros(FORWARD_BATCH_COALESCE_US);
-            while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => break,
-                    () = sleep_until(due) => break,
-                    maybe = rx.recv() => match maybe {
-                        Some(item) => {
+            if fast_disk {
+                // On fast fdatasync/NVMe links (<2 ms), never sleep on an epoll timer: yield once
+                // (~5 us) so sibling tasks awakened on this Tokio runtime coalesce into one
+                // `Command::Batch` frame with zero kernel timer slack.
+                yield_now().await;
+                while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
+                    match rx.try_recv() {
+                        Ok(item) => {
                             if item.reply.is_closed() {
                                 continue;
                             }
                             batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
                             batch.push(item);
-                            while batch.len() < MAX_FORWARD_BATCH
-                                && batch_bytes < MAX_FORWARD_BATCH_BYTES
-                            {
-                                match rx.try_recv() {
-                                    Ok(next) => {
-                                        if next.reply.is_closed() {
-                                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            } else {
+                let due = Instant::now() + Duration::from_micros(FORWARD_BATCH_COALESCE_US);
+                while batch.len() < MAX_FORWARD_BATCH && batch_bytes < MAX_FORWARD_BATCH_BYTES {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        () = sleep_until(due) => break,
+                        maybe = rx.recv() => match maybe {
+                            Some(item) => {
+                                if item.reply.is_closed() {
+                                    continue;
+                                }
+                                batch_bytes = batch_bytes.saturating_add(item.approx_bytes);
+                                batch.push(item);
+                                while batch.len() < MAX_FORWARD_BATCH
+                                    && batch_bytes < MAX_FORWARD_BATCH_BYTES
+                                {
+                                    match rx.try_recv() {
+                                        Ok(next) => {
+                                            if next.reply.is_closed() {
+                                                continue;
+                                            }
+                                            batch_bytes = batch_bytes.saturating_add(next.approx_bytes);
+                                            batch.push(next);
                                         }
-                                        batch_bytes = batch_bytes.saturating_add(next.approx_bytes);
-                                        batch.push(next);
+                                        Err(_) => break,
                                     }
-                                    Err(_) => break,
                                 }
                             }
+                            None => break,
                         }
-                        None => break,
                     }
                 }
             }
@@ -5004,19 +5025,21 @@ async fn run_shard_opaque_applier(
                     meta.push((item.slot, item.outcome, item.active));
                 }
                 let last_slot = slot_cmds.last().map_or(0, |(s, _)| *s);
-                // Inline non-blocking `redb` applies on single-shard nodes (no group WAL) to avoid
-                // `spawn_blocking` wakeup jitter, while offloading multi-shard nodes so concurrent
-                // `pwrite` commits never stall Tokio async worker threads or shatter
-                // `MultiShardBatchBarrier` lockstep across sibling shards.
-                let apply_res =
-                    if node.group_wal.is_none() && engine.apply_is_nonblocking(shard, last_slot) {
-                        Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
-                    } else {
-                        spawn_blocking(move || {
-                            apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds)
-                        })
-                        .await
-                    };
+                let fast_disk = node.disk_pool.ewma_fsync_us() < FAST_FSYNC_THRESHOLD_US;
+                // Inline non-blocking `redb` applies on single-shard nodes or fast-fdatasync hosts
+                // (Linux NVMe/page-cache) to eliminate `spawn_blocking` handoff jitter, while
+                // offloading multi-shard slow-`F_FULLFSYNC` hosts so concurrent `pwrite` commits
+                // never stall Tokio async workers or shatter `MultiShardBatchBarrier` lockstep.
+                let apply_res = if (node.group_wal.is_none() || fast_disk)
+                    && engine.apply_is_nonblocking(shard, last_slot)
+                {
+                    Ok(apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds))
+                } else {
+                    spawn_blocking(move || {
+                        apply_opaque_slots_batch(engine.as_ref(), shard, slot_cmds)
+                    })
+                    .await
+                };
                 applier_in_flight.fetch_sub(batch_len, Ordering::Relaxed);
 
                 match apply_res {
@@ -6025,15 +6048,12 @@ fn should_coalesce_small_batch(
 ) -> bool {
     let fsync_us = node.disk_pool.ewma_fsync_us();
     if node.group_wal.is_none() {
-        let delay = if remote_burst_active {
-            if fsync_us == 0 {
-                Duration::from_micros(SINGLE_SHARD_REMOTE_COALESCE_MIN_US)
-            } else {
-                Duration::from_micros((fsync_us / 2).clamp(
-                    SINGLE_SHARD_REMOTE_COALESCE_MIN_US,
-                    SINGLE_SHARD_REMOTE_COALESCE_MAX_US,
-                ))
-            }
+        let slow_disk_remote = remote_burst_active && fsync_us >= FAST_FSYNC_THRESHOLD_US;
+        let delay = if slow_disk_remote {
+            Duration::from_micros((fsync_us / 2).clamp(
+                SINGLE_SHARD_REMOTE_COALESCE_MIN_US,
+                SINGLE_SHARD_REMOTE_COALESCE_MAX_US,
+            ))
         } else if fsync_us == 0 {
             Duration::from_micros(80)
         } else {
@@ -6044,13 +6064,23 @@ fn should_coalesce_small_batch(
             .schedule_batch_flush_at(Instant::now() + delay);
         return true;
     }
+    let target = node
+        .shards
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len()
+        .clamp(2, 64);
+    let min_window = u64::try_from(target)
+        .unwrap_or(64)
+        .saturating_mul(35)
+        .clamp(600, 2_500);
     let window = if fsync_us == 0 {
-        Duration::from_micros(600)
+        Duration::from_micros(min_window)
     } else {
         Duration::from_micros(
             fsync_us
                 .saturating_mul(2)
-                .clamp(600, MULTI_SHARD_BATCH_WINDOW_MAX_US),
+                .clamp(min_window, MULTI_SHARD_BATCH_WINDOW_MAX_US),
         )
     };
     let min_linger = if fsync_us == 0 {
@@ -6060,12 +6090,6 @@ fn should_coalesce_small_batch(
     };
     let is_settled =
         driver.in_flight.is_empty() && driver.applier_in_flight.load(Ordering::Relaxed) == 0;
-    let target = node
-        .shards
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len()
-        .clamp(2, 64);
     if let Some(mut ticket) = driver.batch_barrier {
         if node.multi_shard_barrier.epoch_completed(ticket.epoch) {
             // Our barrier epoch already released while this proposal was arriving;
@@ -6164,7 +6188,9 @@ fn launch_pipelined_proposals(
         let remote_burst_active = driver
             .last_remote_propose_at
             .is_some_and(|t| t.elapsed() < REMOTE_FORWARD_BURST_WINDOW);
-        let immediate_threshold = if remote_burst_active {
+        let slow_disk_remote =
+            remote_burst_active && node.disk_pool.ewma_fsync_us() >= FAST_FSYNC_THRESHOLD_US;
+        let immediate_threshold = if slow_disk_remote {
             MAX_GROUP_COMMIT_BATCH
         } else {
             BATCH_IMMEDIATE_THRESHOLD
