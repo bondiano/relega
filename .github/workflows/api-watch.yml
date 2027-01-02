@@ -15,12 +15,23 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Compare pinned Bot API snapshot with Telegram changelog and upstream spec
+      - name: Verify Telegram Bot API schema, codegen, and DSL coverage
+        run: |
+          cargo relega api-check
+          cargo relega codegen --check
+      - name: Compare pinned Telegram Bot API snapshot with changelog and upstream spec (read-only)
         run: cargo relega api-watch
+      - name: Verify Discord OpenAPI 3.1 schema, codegen, and upstream diff report (read-only)
+        run: |
+          cargo relega discord-api-check
+          cargo relega discord-codegen --check
+          cargo relega discord-api-watch
+      - name: Run schema diff and control-mutation coverage tests
+        run: cargo test --locked -p xtask

@@ -1,6 +1,7 @@
 //! Verifies that the Bot API version and pinned source metadata agree across
 //! `codegen/telegram/api.json`, `codegen/telegram/source.json`, generated tables, and `README.md`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -11,7 +12,35 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 struct SpecHeader {
     version: String,
+    #[serde(default)]
+    methods: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    types: BTreeMap<String, SpecType>,
 }
+
+#[derive(Deserialize)]
+struct SpecType {
+    #[serde(default)]
+    fields: Vec<SpecField>,
+}
+
+#[derive(Deserialize)]
+struct SpecField {
+    name: String,
+    #[serde(default)]
+    required: bool,
+}
+
+/// Explicit allowlist of Telegram `Update` event fields whose DSL entrypoints are exposed
+/// through composite/specialized matchers rather than an identically named function.
+pub(crate) const DSL_UPDATE_ALLOWLIST: &[(&str, &str)] = &[(
+    "message",
+    "exposed via `on_message`, `text`, `command`, `bot_commands`, `photo`, and media matchers",
+)];
+
+/// Explicit allowlist of Telegram Bot API methods intentionally omitted from generated
+/// public request constructors (empty: 100% of Bot API methods generate `pub struct` + `new`).
+pub(crate) const DSL_METHOD_ALLOWLIST: &[(&str, &str)] = &[];
 
 #[derive(Deserialize)]
 struct SourceMetadata {
@@ -96,15 +125,141 @@ pub(super) fn check(repo_root: &Path) -> Result<()> {
             .push("README.md is missing `**Bot API version:** Bot API <X.Y>` line".to_owned()),
     }
 
+    if !spec.methods.is_empty() || !spec.types.is_empty() {
+        let coverage = audit_dsl_coverage(repo_root, &spec)?;
+        mismatches.extend(coverage);
+    }
+
     if mismatches.is_empty() {
-        println!("Bot API version agrees everywhere: {}", spec.version);
+        println!(
+            "Bot API version and DSL coverage agree everywhere: {} ({} methods, {} update kinds)",
+            spec.version,
+            spec.methods.len(),
+            spec.types
+                .get("Update")
+                .map_or(0, |u| u.fields.iter().filter(|f| !f.required).count())
+        );
         Ok(())
     } else {
         bail!(
-            "Bot API version drift detected:\n  {}",
+            "Bot API version/DSL drift detected:\n  {}",
             mismatches.join("\n  ")
         );
     }
+}
+
+fn to_pascal_case(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut cap_next = true;
+    for ch in raw.chars() {
+        if ch == '_' || ch == '-' {
+            cap_next = true;
+        } else if cap_next {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn collect_router_exports(router_src: &str) -> BTreeSet<String> {
+    let mut exports = BTreeSet::new();
+    let mut in_pub_use_message = false;
+    for line in router_src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("pub use message::{") {
+            in_pub_use_message = true;
+        }
+        if in_pub_use_message {
+            let body = trimmed
+                .strip_prefix("pub use message::{")
+                .unwrap_or(trimmed);
+            for part in body.split([',', '{', '}', ';']) {
+                let ident = part.trim();
+                if !ident.is_empty()
+                    && ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    exports.insert(ident.to_owned());
+                }
+            }
+            if trimmed.contains("};") {
+                in_pub_use_message = false;
+            }
+        }
+    }
+    exports
+}
+
+fn audit_dsl_coverage(repo_root: &Path, spec: &SpecHeader) -> Result<Vec<String>> {
+    let mut gaps = Vec::new();
+    let generated_client_path = repo_root.join("crates/telegram-client/src/generated.rs");
+    let update_info_path = repo_root.join("crates/telegram-types/src/generated/update_info.rs");
+    let router_path = repo_root.join("crates/core/src/router.rs");
+
+    if !generated_client_path.exists() || !update_info_path.exists() || !router_path.exists() {
+        return Ok(gaps);
+    }
+
+    let generated_client = fs::read_to_string(&generated_client_path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read {}", generated_client_path.display()))?;
+    let update_info = fs::read_to_string(&update_info_path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read {}", update_info_path.display()))?;
+    let router_src = fs::read_to_string(&router_path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read {}", router_path.display()))?;
+
+    let method_allow: BTreeSet<&str> = DSL_METHOD_ALLOWLIST.iter().map(|(k, _)| *k).collect();
+    for method_name in spec.methods.keys() {
+        if method_allow.contains(method_name.as_str()) {
+            continue;
+        }
+        let struct_name = to_pascal_case(method_name);
+        let struct_decl = format!("pub struct {struct_name}");
+        let ctor_decl = format!("impl {struct_name} {{");
+        if !generated_client.contains(&struct_decl) || !generated_client.contains(&ctor_decl) {
+            gaps.push(format!(
+                "Bot API method `{method_name}` missing public constructor `{struct_name}::new` in crates/telegram-client/src/generated.rs (not in DSL_METHOD_ALLOWLIST)"
+            ));
+        }
+    }
+
+    let update_allow: BTreeSet<&str> = DSL_UPDATE_ALLOWLIST.iter().map(|(k, _)| *k).collect();
+    let router_exports = collect_router_exports(&router_src);
+    if let Some(update_ty) = spec.types.get("Update") {
+        let spec_update_fields: BTreeSet<&str> = update_ty
+            .fields
+            .iter()
+            .filter(|f| !f.required)
+            .map(|f| f.name.as_str())
+            .collect();
+        for field in &spec_update_fields {
+            let quoted = format!("\"{field}\"");
+            if !update_info.contains(&quoted) {
+                gaps.push(format!(
+                    "Update event `{field}` missing from generated UPDATE_FIELDS in crates/telegram-types/src/generated/update_info.rs"
+                ));
+            }
+            if !update_allow.contains(field) && !router_exports.contains(*field) {
+                gaps.push(format!(
+                    "Update event `{field}` has no public DSL matcher `{field}()` exported in crates/core/src/router.rs (and is not in DSL_UPDATE_ALLOWLIST)"
+                ));
+            }
+        }
+        for (allowed, _) in DSL_UPDATE_ALLOWLIST {
+            if !spec_update_fields.contains(allowed) {
+                gaps.push(format!(
+                    "stale DSL_UPDATE_ALLOWLIST entry `{allowed}` no longer exists in Update spec"
+                ));
+            }
+        }
+    }
+    Ok(gaps)
 }
 
 const SHA256_K: [u32; 64] = [
@@ -340,6 +495,47 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("README.md documents `Bot API 10.3`")
+        );
+    }
+
+    #[test]
+    fn workspace_dsl_coverage_passes_and_control_mutation_reports_gaps() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let spec_bytes =
+            fs::read(repo_root.join("codegen/telegram/api.json")).expect("read api.json");
+        let mut spec: SpecHeader = serde_json::from_slice(&spec_bytes).expect("parse api.json");
+
+        let clean_gaps = audit_dsl_coverage(repo_root, &spec).expect("clean coverage audit");
+        assert!(
+            clean_gaps.is_empty(),
+            "workspace Bot API -> DSL coverage should have 0 gaps, got: {clean_gaps:?}"
+        );
+
+        // Control mutation: add a synthetic Bot API method and Update event not in allowlist.
+        spec.methods
+            .insert("sendFutureCard".to_owned(), serde_json::json!({}));
+        spec.types
+            .get_mut("Update")
+            .expect("Update type in spec")
+            .fields
+            .push(SpecField {
+                name: "future_story_reaction".to_owned(),
+                required: false,
+            });
+        let mutated_gaps = audit_dsl_coverage(repo_root, &spec).expect("mutated coverage audit");
+        assert!(
+            mutated_gaps
+                .iter()
+                .any(|g| g.contains("sendFutureCard") && g.contains("SendFutureCard::new")),
+            "expected missing public constructor gap, got: {mutated_gaps:?}"
+        );
+        assert!(
+            mutated_gaps
+                .iter()
+                .any(|g| g.contains("future_story_reaction") && g.contains("router.rs")),
+            "expected missing DSL matcher gap, got: {mutated_gaps:?}"
         );
     }
 }

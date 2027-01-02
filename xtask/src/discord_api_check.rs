@@ -4,9 +4,15 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use miette::{IntoDiagnostic, Result, WrapErr, bail};
 use serde::Deserialize;
+
+use crate::discord_api_diff;
+
+const DISCORD_UPSTREAM_OPENAPI_URL: &str =
+    "https://raw.githubusercontent.com/discord/discord-api-spec/main/specs/openapi.json";
 
 #[derive(Deserialize)]
 struct OpenApiInfo {
@@ -104,6 +110,40 @@ pub(super) fn check(repo_root: &Path) -> Result<()> {
             mismatches.join("\n  ")
         );
     }
+}
+
+/// Read-only periodic Discord `OpenAPI` 3.1 watch: compares the pinned `codegen/discord/openapi.json`
+/// against upstream `discord/discord-api-spec` and reports affected types and fixtures without
+/// mutating any workspace files or public API.
+pub(super) fn watch(repo_root: &Path) -> Result<()> {
+    check(repo_root)?;
+    let local_bytes = fs::read(repo_root.join("codegen/discord/openapi.json"))
+        .into_diagnostic()
+        .wrap_err("failed to read local codegen/discord/openapi.json")?;
+    let output = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", DISCORD_UPSTREAM_OPENAPI_URL])
+        .output()
+        .into_diagnostic()
+        .wrap_err("failed to execute curl for Discord upstream OpenAPI spec")?;
+    if !output.status.success() {
+        bail!(
+            "upstream Discord OpenAPI fetch failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let upstream_sha = sha256_hex(&output.stdout);
+    let local_sha = sha256_hex(&local_bytes);
+    if upstream_sha == local_sha {
+        println!("Discord OpenAPI up to date (sha256 {local_sha})");
+        return Ok(());
+    }
+    let diff = discord_api_diff::diff_json(&local_bytes, &output.stdout, Some(repo_root))?;
+    println!(
+        "Discord OpenAPI upstream changes detected (read-only report; no public API auto-mutated):"
+    );
+    print!("{}", diff.render());
+    Ok(())
 }
 
 fn extract_const_version(source: &str) -> Option<&str> {

@@ -68,6 +68,8 @@ enum CliCommand {
         /// Path to the newer Discord `OpenAPI` JSON snapshot
         new: PathBuf,
     },
+    /// Compare pinned Discord `OpenAPI` 3.1 spec against upstream `discord/discord-api-spec` (read-only)
+    DiscordApiWatch,
     /// Compare the pinned local snapshot against Telegram changelog and upstream spec
     ApiWatch,
     /// Run pure-Rust style, totality, and CI workflow invariant checks
@@ -217,7 +219,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let new = new.unwrap_or_else(|| root().join("codegen/telegram/api.json"));
             api_diff::run(&old, &new)?;
         }
-        CliCommand::DiscordApiDiff { old, new } => discord_api_diff::run(&old, &new)?,
+        CliCommand::DiscordApiDiff { old, new } => discord_api_diff::run(&old, &new, root())?,
+        CliCommand::DiscordApiWatch => discord_api_check::watch(root())?,
         CliCommand::ApiWatch => api_watch::run(root())?,
         CliCommand::Style { fix } => style::run(root(), fix)?,
         CliCommand::Lint => lint()?,

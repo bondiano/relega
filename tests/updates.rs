@@ -12,7 +12,7 @@ use relega::telegram::client::requests::{
 use relega::telegram::client::{Album, Execute, InputFile};
 use relega::telegram::model::{Message, Update};
 use relega::telegram::router::{
-    Caption, Command, Router, Text, caption, command, command_for, text,
+    Caption, Command, Router, State, Text, caption, command, command_for, text, unknown,
 };
 use relega::telegram::session::{Sender, SessionKey, by_chat_and_sender};
 use relega::telegram::update::{
@@ -674,4 +674,89 @@ fn raw_update_remains_accessible_to_low_level_plugins() {
     let mut actor = ChatActor::new(0);
     assert_eq!(complete(actor.receive(&bot, &update)), Ok(Outcome::Changed));
     assert_eq!(*actor.session(), 777);
+}
+
+#[test]
+fn t05_unknown_update_variant_does_not_interrupt_subsequent_known_updates() {
+    async fn on_ping(_: Command, State(count): State<u32>) -> Result<Change<u32>, ()> {
+        Ok(Change::Set(count + 1))
+    }
+
+    async fn on_unknown(update: Update, State(count): State<u32>) -> Result<Change<u32>, ()> {
+        assert!(update.extra.contains_key("future_bot_api_11_event"));
+        Ok(Change::Set(count + 100))
+    }
+
+    let ping_1: Update = from_value(json!({
+        "update_id": 1,
+        "message": {
+            "message_id": 1,
+            "date": 100,
+            "chat": {"id": 42, "type": "private"},
+            "from": user(7),
+            "text": "/ping",
+            "entities": [{"type": "bot_command", "offset": 0, "length": 5}]
+        }
+    }))
+    .expect("ping 1");
+    let future_unknown: Update = from_value(json!({
+        "update_id": 2,
+        "future_bot_api_11_event": {
+            "chat": {"id": 42, "type": "private"},
+            "payload": {"flag": true}
+        }
+    }))
+    .expect("future unknown update");
+    let ping_2: Update = from_value(json!({
+        "update_id": 3,
+        "message": {
+            "message_id": 2,
+            "date": 101,
+            "chat": {"id": 42, "type": "private"},
+            "from": user(7),
+            "text": "/ping",
+            "entities": [{"type": "bot_command", "offset": 0, "length": 5}]
+        }
+    }))
+    .expect("ping 2");
+
+    // 1. Without an explicit `unknown()` handler, unknown variants pass safely and never
+    // interrupt subsequent known updates on the same actor.
+    let bot_default = Bot::new(()).plugin(Router::new().on(command("ping"), on_ping));
+    let mut actor = ChatActor::new(0_u32);
+    assert_eq!(
+        complete(actor.receive(&bot_default, &ping_1)),
+        Ok(Outcome::Changed)
+    );
+    assert_eq!(
+        complete(actor.receive(&bot_default, &future_unknown)),
+        Ok(Outcome::Unmatched)
+    );
+    assert_eq!(
+        complete(actor.receive(&bot_default, &ping_2)),
+        Ok(Outcome::Changed)
+    );
+    assert_eq!(*actor.session(), 2);
+
+    // 2. With an explicit `unknown()` handler, unknown variants route cleanly and the
+    // following known update is still processed normally.
+    let bot_with_unknown = Bot::new(()).plugin(
+        Router::new()
+            .on(command("ping"), on_ping)
+            .on(unknown(), on_unknown),
+    );
+    let mut actor2 = ChatActor::new(0_u32);
+    assert_eq!(
+        complete(actor2.receive(&bot_with_unknown, &ping_1)),
+        Ok(Outcome::Changed)
+    );
+    assert_eq!(
+        complete(actor2.receive(&bot_with_unknown, &future_unknown)),
+        Ok(Outcome::Changed)
+    );
+    assert_eq!(
+        complete(actor2.receive(&bot_with_unknown, &ping_2)),
+        Ok(Outcome::Changed)
+    );
+    assert_eq!(*actor2.session(), 102);
 }

@@ -150,7 +150,46 @@ impl SpecDiff {
         self.render_methods(&mut out);
         self.render_types(&mut out);
         self.render_update_events(&mut out);
+        self.render_dsl_impact(&mut out);
         out
+    }
+
+    fn render_dsl_impact(&self, out: &mut String) {
+        let mut impacted_constructors = BTreeSet::new();
+        for m in &self.added_methods {
+            impacted_constructors.insert(pascal_case(m));
+        }
+        for m in &self.removed_methods {
+            impacted_constructors.insert(pascal_case(m));
+        }
+        for m in &self.changed_methods {
+            impacted_constructors.insert(pascal_case(&m.name));
+        }
+        let mut impacted_handlers = BTreeSet::new();
+        for ev in &self.added_update_events {
+            impacted_handlers.insert(ev.clone());
+        }
+        for ev in &self.removed_update_events {
+            impacted_handlers.insert(ev.clone());
+        }
+        for ev in &self.changed_update_events {
+            impacted_handlers.insert(ev.field.clone());
+        }
+        if !impacted_constructors.is_empty() || !impacted_handlers.is_empty() {
+            let _ = writeln!(out, "DSL impact:");
+            if !impacted_constructors.is_empty() {
+                let list: Vec<_> = impacted_constructors.into_iter().collect();
+                let _ = writeln!(out, "  affected request constructors: {}", list.join(", "));
+            }
+            if !impacted_handlers.is_empty() {
+                let list: Vec<_> = impacted_handlers.into_iter().collect();
+                let _ = writeln!(
+                    out,
+                    "  affected router update handlers: {}",
+                    list.join(", ")
+                );
+            }
+        }
     }
 
     fn render_methods(&self, out: &mut String) {
@@ -225,6 +264,22 @@ impl SpecDiff {
             );
         }
     }
+}
+
+fn pascal_case(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut cap_next = true;
+    for ch in raw.chars() {
+        if ch == '_' || ch == '-' {
+            cap_next = true;
+        } else if cap_next {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn render_field_diff(
@@ -573,5 +628,41 @@ mod tests {
         assert_eq!(diff.changed_update_events.len(), 1);
         assert_eq!(diff.changed_update_events[0].field, "message");
         assert_eq!(diff.changed_update_events[0].new_types, ["BotFullInfo"]);
+        let rendered = diff.render();
+        assert!(rendered.contains("affected request constructors: SendMessage"));
+        assert!(rendered.contains("affected router update handlers: message"));
+    }
+
+    #[test]
+    fn control_addition_of_field_and_update_event_appears_in_dsl_impact_report() {
+        let base_str = include_str!("../../codegen/telegram/api.json");
+        let mut mutated: Value = from_str(base_str).expect("spec json");
+
+        mutated["methods"]["sendMessage"]["fields"]
+            .as_array_mut()
+            .expect("sendMessage fields")
+            .push(serde_json::json!({
+                "name": "priority_hint",
+                "types": ["String"],
+                "required": false,
+                "description": "Control synthetic field"
+            }));
+        mutated["types"]["Update"]["fields"]
+            .as_array_mut()
+            .expect("Update fields")
+            .push(serde_json::json!({
+                "name": "future_story_reaction",
+                "types": ["MessageReactionUpdated"],
+                "required": false,
+                "description": "Control synthetic update event"
+            }));
+
+        let mutated_bytes = to_vec(&mutated).expect("serialize mutated");
+        let diff = diff_json(base_str.as_bytes(), &mutated_bytes).expect("diff");
+        let rendered = diff.render();
+        assert!(rendered.contains("+fields: priority_hint"));
+        assert!(rendered.contains("Added Update events: future_story_reaction"));
+        assert!(rendered.contains("affected request constructors: SendMessage"));
+        assert!(rendered.contains("affected router update handlers: future_story_reaction"));
     }
 }
